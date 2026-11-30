@@ -3,10 +3,24 @@ import prisma from '../config/database';
 export interface SoftDeletedSets {
   properties: Set<string>;
   units: Set<string>;
+  deletedUnitKeys: Set<string>;
   tenants: Set<string>;
   workOrders: Set<string>;
   serviceRequests: Set<string>;
   inactiveProperties: Set<string>;
+}
+
+const cleanUnitNum = (val: any) =>
+  String(val || '').replace(/^unit\s+/i, '').toLowerCase().trim();
+
+export function isDeletedUnitRecord(
+  sets: SoftDeletedSets,
+  propertyId?: string | null,
+  unitNumber?: string | null
+): boolean {
+  if (!propertyId || !unitNumber || sets.deletedUnitKeys.size === 0) return false;
+  const cleaned = cleanUnitNum(unitNumber);
+  return Boolean(cleaned && sets.deletedUnitKeys.has(`${propertyId}::${cleaned}`));
 }
 
 /**
@@ -17,6 +31,7 @@ export async function getSoftDeletedSets(companyId?: string): Promise<SoftDelete
   const sets: SoftDeletedSets = {
     properties: new Set<string>(),
     units: new Set<string>(),
+    deletedUnitKeys: new Set<string>(),
     tenants: new Set<string>(),
     workOrders: new Set<string>(),
     serviceRequests: new Set<string>(),
@@ -43,6 +58,23 @@ export async function getSoftDeletedSets(companyId?: string): Promise<SoftDelete
   }
 
   try {
+    if (sets.units.size > 0) {
+      const deletedUnits = await prisma.unit.findMany({
+        where: { id: { in: Array.from(sets.units) } },
+        select: { propertyId: true, unitNumber: true },
+      });
+      for (const u of deletedUnits) {
+        const cleaned = cleanUnitNum(u.unitNumber);
+        if (u.propertyId && cleaned) {
+          sets.deletedUnitKeys.add(`${u.propertyId}::${cleaned}`);
+        }
+      }
+    }
+  } catch {
+    // ignore safely
+  }
+
+  try {
     const inactiveProps = await prisma.property.findMany({
       where: {
         ...(companyId ? { companyId } : {}),
@@ -59,4 +91,3 @@ export async function getSoftDeletedSets(companyId?: string): Promise<SoftDelete
 
   return sets;
 }
-

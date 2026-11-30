@@ -3,7 +3,7 @@ import prisma from '../config/database.js';
 import { sendSuccess } from '../utils/apiResponse.js';
 import { AuthenticatedRequest } from '../middlewares/auth.middleware.js';
 import { createNotification } from '../services/notification.helper.js';
-import { getSoftDeletedSets } from '../utils/restoreBinFilter.js';
+import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter.js';
 
 export class WorkOrderController {
   async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -25,6 +25,7 @@ export class WorkOrderController {
         if (softDeleted.workOrders.has(wo.id)) return false;
         if (wo.propertyId && (softDeleted.properties.has(wo.propertyId) || softDeleted.inactiveProperties.has(wo.propertyId))) return false;
         if (wo.property && ['Inactive', 'Deleted'].includes(wo.property.status)) return false;
+        if (isDeletedUnitRecord(softDeleted, wo.propertyId, wo.unitNumber)) return false;
         return true;
       });
 
@@ -37,6 +38,7 @@ export class WorkOrderController {
         if (softDeleted.serviceRequests.has(sr.id)) return false;
         if (sr.propertyId && (softDeleted.properties.has(sr.propertyId) || softDeleted.inactiveProperties.has(sr.propertyId))) return false;
         if (sr.tenantId && softDeleted.tenants.has(sr.tenantId)) return false;
+        if (isDeletedUnitRecord(softDeleted, sr.propertyId, sr.unitNumber)) return false;
         return true;
       });
 

@@ -304,8 +304,12 @@ export class UnitController {
       });
       if (!check) throw new AppError('Unit not found.', 404, 'NOT_FOUND');
 
+      const bareUnitNum = String(check.unitNumber || '').replace(/^unit\s+/i, '').trim();
+      const unitVariants = Array.from(new Set([check.unitNumber, bareUnitNum, `Unit ${bareUnitNum}`].filter(Boolean)));
+
       await prisma.$transaction(async (tx) => {
-        await tx.invoice.deleteMany({ where: { unitNumber: check?.unitNumber, propertyId: check?.propertyId } });
+        await tx.invoice.deleteMany({ where: { unitNumber: { in: unitVariants }, propertyId: check?.propertyId } });
+        await tx.serviceRequest.deleteMany({ where: { unitNumber: { in: unitVariants }, propertyId: check?.propertyId } });
         await tx.rentPayment.deleteMany({ where: { unitId: id } });
         await tx.moveIn.deleteMany({ where: { unitId: id } });
         await tx.moveOut.deleteMany({ where: { unitId: id } });

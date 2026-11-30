@@ -3,7 +3,7 @@ import prisma from '../config/database';
 import { sendSuccess } from '../utils/apiResponse';
 import { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import { createNotification } from '../services/notification.helper';
-import { getSoftDeletedSets } from '../utils/restoreBinFilter';
+import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter';
 
 class ServiceRequestController {
   async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -21,6 +21,7 @@ class ServiceRequestController {
         if (softDeleted.serviceRequests.has(r.id)) return false;
         if (r.propertyId && (softDeleted.properties.has(r.propertyId) || softDeleted.inactiveProperties.has(r.propertyId))) return false;
         if (r.tenantId && softDeleted.tenants.has(r.tenantId)) return false;
+        if (isDeletedUnitRecord(softDeleted, r.propertyId, r.unitNumber)) return false;
         return true;
       });
 
