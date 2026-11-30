@@ -7,6 +7,7 @@ import { env } from '../config/env';
 import { createNotification } from '../services/notification.helper';
 import { emailService } from '../services/email.service';
 import { getNewYorkDateStr } from '../services/billingAutomation.service';
+import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter';
 
 class InvoiceController {
   async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -79,42 +80,53 @@ class InvoiceController {
         });
       });
 
-      const formatted = invoices.map((inv: any) => {
-        let tName = inv.tenantName;
-        let pName = inv.propertyName;
-        let uNum = inv.unitNumber;
-        let pId = inv.propertyId;
+      const softDeleted = await getSoftDeletedSets(companyId);
 
-        if (inv.tenant) {
-          const fullName = `${inv.tenant.firstName || ''} ${inv.tenant.lastName || ''}`.trim();
-          if ((!tName || tName === 'Unknown Tenant') && fullName) {
-            tName = fullName;
-          }
-          const prop = inv.tenant.unit?.property || inv.tenant.leases?.[0]?.property;
-          const unit = inv.tenant.unit || inv.tenant.leases?.[0]?.unit;
-          if ((!pName || pName === 'Unknown Property') && prop?.name) {
-            pName = prop.name;
-          }
-          if ((!pId || pId === 'default') && prop?.id) {
-            pId = prop.id;
-          }
-          if ((!uNum || uNum === '') && unit?.unitNumber) {
-            uNum = unit.unitNumber;
-          }
-        }
+      const formatted = invoices
+        .map((inv: any) => {
+          let tName = inv.tenantName;
+          let pName = inv.propertyName;
+          let uNum = inv.unitNumber;
+          let pId = inv.propertyId;
 
-        return {
-          ...inv,
-          tenantName: tName || inv.tenantName || 'Unknown Tenant',
-          propertyName: pName || inv.propertyName || 'Unknown Property',
-          unitNumber: uNum || inv.unitNumber || '',
-          propertyId: pId || inv.propertyId || 'default',
-          dueDate: inv.dueDate || '',
-          lineItems: (() => {
-            try { return JSON.parse(inv.lineItems as string); } catch { return []; }
-          })(),
-        };
-      });
+          if (inv.tenant) {
+            const fullName = `${inv.tenant.firstName || ''} ${inv.tenant.lastName || ''}`.trim();
+            if ((!tName || tName === 'Unknown Tenant') && fullName) {
+              tName = fullName;
+            }
+            const prop = inv.tenant.unit?.property || inv.tenant.leases?.[0]?.property;
+            const unit = inv.tenant.unit || inv.tenant.leases?.[0]?.unit;
+            if ((!pName || pName === 'Unknown Property') && prop?.name) {
+              pName = prop.name;
+            }
+            if ((!pId || pId === 'default') && prop?.id) {
+              pId = prop.id;
+            }
+            if ((!uNum || uNum === '') && unit?.unitNumber) {
+              uNum = unit.unitNumber;
+            }
+          }
+
+          return {
+            ...inv,
+            tenantName: tName || inv.tenantName || 'Unknown Tenant',
+            propertyName: pName || inv.propertyName || 'Unknown Property',
+            unitNumber: uNum || inv.unitNumber || '',
+            propertyId: pId || inv.propertyId || 'default',
+            dueDate: inv.dueDate || '',
+            lineItems: (() => {
+              try { return JSON.parse(inv.lineItems as string); } catch { return []; }
+            })(),
+          };
+        })
+        .filter((inv: any) => {
+          if (softDeleted.invoices.has(inv.id)) return false;
+          if (inv.propertyId && (softDeleted.properties.has(inv.propertyId) || softDeleted.inactiveProperties.has(inv.propertyId))) return false;
+          if (inv.tenantId && softDeleted.tenants.has(inv.tenantId)) return false;
+          if (inv.tenant?.unitId && softDeleted.units.has(inv.tenant.unitId)) return false;
+          if (isDeletedUnitRecord(softDeleted, inv.propertyId, inv.unitNumber)) return false;
+          return true;
+        });
 
       return sendSuccess({ res, data: formatted });
     } catch (error) {
