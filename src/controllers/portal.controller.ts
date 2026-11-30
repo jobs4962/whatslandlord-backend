@@ -152,6 +152,7 @@ export class PortalController {
           res,
           data: {
             currentRent: 0,
+            monthlyRent: 0,
             nextDueDate: 'N/A',
             outstandingBalance: 0,
             activeVisitors: 0,
@@ -220,12 +221,14 @@ export class PortalController {
       // The oldest unpaid invoice is the next one due
       const oldestUnpaid = unpaidInvoices[0];
       const currentRent = oldestUnpaid ? oldestUnpaid.balance : 0;
+      const monthlyRent = Number(activeLease?.rentAmount ?? (tenant as any)?.unit?.rentAmount ?? 0);
       const nextDueDate = oldestUnpaid ? oldestUnpaid.dueDate : 'N/A';
 
       return sendSuccess({
         res,
         data: {
           currentRent,
+          monthlyRent,
           nextDueDate,
           outstandingBalance,
           activeVisitors: 0,
