@@ -351,7 +351,25 @@ export class RestoreBinController {
         (userObj ? `${userObj.firstName || ''} ${userObj.lastName || ''}`.trim() : '') ||
         userEmail ||
         'Property Manager';
-      const serializedData = typeof data === 'string' ? data : JSON.stringify(data || {});
+      const parsedDataObj = typeof data === 'string'
+        ? (() => { try { return JSON.parse(data); } catch { return {}; } })()
+        : { ...(data || {}) };
+
+      if (entityType === 'Unit' && !parsedDataObj.previousTenantId) {
+        const assignedTenant = await prisma.tenant.findFirst({
+          where: { unitId: entityId },
+          select: { id: true },
+        }).catch(() => null);
+        if (assignedTenant?.id) parsedDataObj.previousTenantId = assignedTenant.id;
+      } else if (entityType === 'Tenant' && !parsedDataObj.previousUnitId) {
+        const tenantRec = await prisma.tenant.findUnique({
+          where: { id: entityId },
+          select: { unitId: true },
+        }).catch(() => null);
+        if (tenantRec?.unitId) parsedDataObj.previousUnitId = tenantRec.unitId;
+      }
+
+      const serializedData = JSON.stringify(parsedDataObj);
       const now = new Date();
       const itemDeletedAt = deletedAt ? new Date(deletedAt) : now;
 
@@ -384,11 +402,25 @@ export class RestoreBinController {
             where: { id: entityId },
             data: { status: 'UnderMaintenance' as any },
           }).catch(() => {});
+          await prisma.tenant.updateMany({
+            where: { unitId: entityId },
+            data: { unitId: null },
+          }).catch(() => {});
         } else if (entityType === 'Tenant') {
+          const tenantRec = await prisma.tenant.findUnique({
+            where: { id: entityId },
+            select: { unitId: true },
+          }).catch(() => null);
           await prisma.tenant.update({
             where: { id: entityId },
-            data: { status: 'Inactive' as any },
+            data: { status: 'Inactive' as any, unitId: null },
           }).catch(() => {});
+          if (tenantRec?.unitId) {
+            await prisma.unit.update({
+              where: { id: tenantRec.unitId },
+              data: { status: 'Vacant' as any },
+            }).catch(() => {});
+          }
         } else if (entityType === 'Lease') {
           await prisma.lease.update({
             where: { id: entityId },
@@ -414,6 +446,92 @@ export class RestoreBinController {
           deletedAt: now,
         },
       });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  private async evaluateRestoreConflict(item: any, entityData: any) {
+    const entityType = String(item.entityType || '');
+    const entityId = String(item.entityId || '');
+
+    if (entityType === 'Unit') {
+      const unit = await prisma.unit.findUnique({
+        where: { id: entityId },
+        include: { leases: { orderBy: { startDate: 'desc' }, take: 1 } },
+      }).catch(() => null);
+
+      const prevTenantId = entityData?.previousTenantId || entityData?.tenantId || unit?.leases?.[0]?.tenantId || null;
+      if (prevTenantId) {
+        const prevTenant = await prisma.tenant.findUnique({
+          where: { id: prevTenantId },
+          select: { id: true, firstName: true, lastName: true, unitId: true, status: true },
+        }).catch(() => null);
+        if (prevTenant && prevTenant.unitId && prevTenant.unitId !== entityId) {
+          const tName = `${prevTenant.firstName || ''} ${prevTenant.lastName || ''}`.trim() || 'Previous tenant';
+          return {
+            hasConflict: true,
+            warningMessage: `Previous tenant "${tName}" is now assigned to another unit. Restoring this unit will set it to Vacant and permanently delete its old leases, invoices, payments, and maintenance records so there is no data conflict.`,
+          };
+        }
+      }
+      const otherTenantOnUnit = await prisma.tenant.findFirst({
+        where: { unitId: entityId, status: { not: 'Inactive' }, ...(prevTenantId ? { id: { not: prevTenantId } } : {}) },
+      }).catch(() => null);
+      if (otherTenantOnUnit) {
+        return {
+          hasConflict: true,
+          warningMessage: `This unit already has another active tenant assigned. Restoring will keep the unit clean and permanently delete conflicting old leases, invoices, payments, and maintenance records.`,
+        };
+      }
+    } else if (entityType === 'Tenant') {
+      const prevUnitId = entityData?.previousUnitId || entityData?.unitId || null;
+      if (prevUnitId) {
+        const prevUnit = await prisma.unit.findUnique({
+          where: { id: prevUnitId },
+          select: { id: true, unitNumber: true, status: true },
+        }).catch(() => null);
+        const currentOccupant = await prisma.tenant.findFirst({
+          where: { unitId: prevUnitId, id: { not: entityId }, status: { not: 'Inactive' } },
+          select: { id: true, firstName: true, lastName: true },
+        }).catch(() => null);
+        if (currentOccupant || prevUnit?.status === 'Occupied') {
+          return {
+            hasConflict: true,
+            warningMessage: `Previous unit "${prevUnit?.unitNumber || 'Unit'}" is now occupied by another tenant. Restoring this tenant will set them as Unassigned and permanently delete their old leases, invoices, payments, and maintenance records to prevent data collapse.`,
+          };
+        }
+      }
+    }
+
+    return { hasConflict: false, warningMessage: null };
+  }
+
+  async checkRestore(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      await RestoreBinController.ensureTable();
+      const id = req.params.id as string;
+      const companyId = req.user?.companyId;
+
+      const items: any[] = await prisma.$queryRawUnsafe(
+        `SELECT * FROM restore_bin WHERE id = ? ${companyId ? 'AND (companyId = ? OR companyId IS NULL)' : ''} LIMIT 1`,
+        ...(companyId ? [id, companyId] : [id])
+      );
+
+      if (!items || items.length === 0) {
+        throw new AppError('Item not found in Restore Bin', 404);
+      }
+
+      const item = items[0];
+      let entityData: any = {};
+      try {
+        entityData = JSON.parse(item.data);
+      } catch {
+        entityData = {};
+      }
+
+      const result = await this.evaluateRestoreConflict(item, entityData);
+      return sendSuccess({ res, data: result });
     } catch (error) {
       next(error);
     }
@@ -468,11 +586,37 @@ export class RestoreBinController {
           });
         }
       } else if (entityType === 'Unit') {
+        const conflictCheck = await this.evaluateRestoreConflict(item, entityData);
+        const purgeConflicts = Boolean(req.body?.purgeConflicts) || conflictCheck.hasConflict;
         const existing = await prisma.unit.findUnique({ where: { id: entityId } }).catch(() => null);
-        if (existing) {
+
+        if (purgeConflicts && existing) {
+          const bareUnit = String(existing.unitNumber || '').replace(/^unit\s+/i, '').trim();
+          const unitVariants = Array.from(new Set([existing.unitNumber, bareUnit, bareUnit ? `Unit ${bareUnit}` : ''].filter(Boolean)));
+          await prisma.$transaction(async (tx) => {
+            if (existing.propertyId && unitVariants.length > 0) {
+              await tx.invoice.deleteMany({ where: { propertyId: existing.propertyId, unitNumber: { in: unitVariants } } });
+              await tx.serviceRequest.deleteMany({ where: { propertyId: existing.propertyId, unitNumber: { in: unitVariants } } });
+            }
+            await tx.rentPayment.deleteMany({ where: { unitId: entityId } });
+            await tx.lease.deleteMany({ where: { unitId: entityId } });
+            await tx.unit.update({ where: { id: entityId }, data: { status: 'Vacant' as any } });
+          }).catch((err: any) => {
+            console.error('Failed to purge conflicts while restoring unit:', err);
+          });
+        } else if (existing) {
+          const prevTenantId = entityData.previousTenantId || entityData.tenantId || null;
+          let restoredStatus = entityData.status && entityData.status !== 'Inactive' ? entityData.status : 'Vacant';
+          if (prevTenantId) {
+            const prevTenant = await prisma.tenant.findUnique({ where: { id: prevTenantId }, select: { id: true, unitId: true, status: true } }).catch(() => null);
+            if (prevTenant && !prevTenant.unitId && prevTenant.status !== 'Inactive') {
+              await prisma.tenant.update({ where: { id: prevTenant.id }, data: { unitId: entityId } }).catch(() => {});
+              restoredStatus = 'Occupied';
+            }
+          }
           await prisma.unit.update({
             where: { id: entityId },
-            data: { status: (entityData.status && entityData.status !== 'Inactive' ? entityData.status : 'Vacant') as any },
+            data: { status: restoredStatus as any },
           });
         } else {
           await (prisma.unit.create as any)({
@@ -488,11 +632,36 @@ export class RestoreBinController {
           });
         }
       } else if (entityType === 'Tenant') {
+        const conflictCheck = await this.evaluateRestoreConflict(item, entityData);
+        const purgeConflicts = Boolean(req.body?.purgeConflicts) || conflictCheck.hasConflict;
         const existing = await prisma.tenant.findUnique({ where: { id: entityId } }).catch(() => null);
-        if (existing) {
+
+        if (purgeConflicts && existing) {
+          await prisma.$transaction(async (tx) => {
+            await tx.invoice.deleteMany({ where: { tenantId: entityId } });
+            await tx.rentPayment.deleteMany({ where: { tenantId: entityId } });
+            await tx.lease.deleteMany({ where: { tenantId: entityId } });
+            await tx.serviceRequest.deleteMany({ where: { tenantId: entityId } });
+            await tx.tenant.update({ where: { id: entityId }, data: { status: 'Active' as any, unitId: null } });
+          }).catch((err: any) => {
+            console.error('Failed to purge conflicts while restoring tenant:', err);
+          });
+        } else if (existing) {
+          const prevUnitId = entityData.previousUnitId || entityData.unitId || null;
+          let restoredUnitId: string | null = null;
+          if (prevUnitId) {
+            const prevUnit = await prisma.unit.findUnique({ where: { id: prevUnitId }, select: { id: true, status: true } }).catch(() => null);
+            if (prevUnit && prevUnit.status !== 'Occupied') {
+              restoredUnitId = prevUnit.id;
+              await prisma.unit.update({ where: { id: prevUnit.id }, data: { status: 'Occupied' as any } }).catch(() => {});
+            }
+          }
           await prisma.tenant.update({
             where: { id: entityId },
-            data: { status: (entityData.status && entityData.status !== 'Inactive' ? entityData.status : 'Active') as any },
+            data: {
+              status: (entityData.status && entityData.status !== 'Inactive' ? entityData.status : 'Active') as any,
+              unitId: restoredUnitId,
+            },
           });
         } else {
           const resolvedFirstName = entityData.firstName || item.title?.split(' ')[0] || 'Tenant';

@@ -8,6 +8,7 @@ import cloudinary from '../config/cloudinary.js';
 import { getManagerCompanyId } from '../utils/companyHelper.js';
 import { ensureRole } from '../utils/roleHelper.js';
 import { emailService } from '../services/email.service';
+import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter.js';
 
 export class TenantController {
   async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -17,7 +18,9 @@ export class TenantController {
         return sendSuccess({ res, data: [] });
       }
 
-      const tenants = await prisma.tenant.findMany({
+      const softDeleted = await getSoftDeletedSets(companyId);
+
+      const rawTenants = await prisma.tenant.findMany({
         where: {
           ...(companyId ? { companyId } : {}),
           status: { not: 'Inactive' },
@@ -32,6 +35,24 @@ export class TenantController {
           invoices: true,
         },
       });
+
+      const tenants = rawTenants
+        .filter((t: any) => !softDeleted.tenants.has(t.id))
+        .map((t: any) => {
+          const isUnitDeleted = t.unitId && softDeleted.units.has(t.unitId);
+          const filteredInvoices = (t.invoices || []).filter((inv: any) => {
+            if (softDeleted.invoices.has(inv.id)) return false;
+            if (inv.propertyId && softDeleted.properties.has(inv.propertyId)) return false;
+            if (isDeletedUnitRecord(softDeleted, inv.propertyId, inv.unitNumber)) return false;
+            return true;
+          });
+          return {
+            ...t,
+            unitId: isUnitDeleted ? null : t.unitId,
+            unit: isUnitDeleted ? null : t.unit,
+            invoices: filteredInvoices,
+          };
+        });
 
       return sendSuccess({ res, data: tenants });
     } catch (error) {
@@ -228,9 +249,27 @@ export class TenantController {
       });
       if (!tenant) throw new AppError('Tenant not found.', 404, 'NOT_FOUND');
 
+      const softDeleted = await getSoftDeletedSets(companyId);
+      const isUnitDeleted = tenant.unitId && softDeleted.units.has(tenant.unitId);
+      const filteredInvoices = ((tenant as any).invoices || []).filter((inv: any) => {
+        if (softDeleted.invoices.has(inv.id)) return false;
+        if (inv.propertyId && softDeleted.properties.has(inv.propertyId)) return false;
+        if (isDeletedUnitRecord(softDeleted, inv.propertyId, inv.unitNumber)) return false;
+        return true;
+      });
+      const filteredLeases = ((tenant as any).leases || []).filter(
+        (l: any) => !(l.unitId && softDeleted.units.has(l.unitId))
+      );
+
       return sendSuccess({
         res,
-        data: tenant,
+        data: {
+          ...tenant,
+          unitId: isUnitDeleted ? null : tenant.unitId,
+          unit: isUnitDeleted ? null : tenant.unit,
+          invoices: filteredInvoices,
+          leases: filteredLeases,
+        },
       });
     } catch (error) {
       next(error);
