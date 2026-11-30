@@ -715,6 +715,7 @@ export class ReportService {
 
       const matchedUnit = resolveUnitFromPropAndNumber(wo.propertyId, wo.unitNumber);
       if (matchedUnit && softDeletedUnitsSet.has(matchedUnit.id)) return;
+      if (wo.unitNumber && !matchedUnit) return;
       seenExpenseIds.add(wo.id);
 
       const categoryName = wo.vendor?.serviceType
@@ -748,6 +749,9 @@ export class ReportService {
 
       const matchedUnit = resolveUnitFromPropAndNumber(sr.propertyId, sr.unitNumber);
       if (matchedUnit && softDeletedUnitsSet.has(matchedUnit.id)) {
+        return;
+      }
+      if (sr.unitNumber && !matchedUnit) {
         return;
       }
 

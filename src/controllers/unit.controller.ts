@@ -8,6 +8,7 @@ import {
   parseDateUTC,
   calculateProratedFirstMonthRent,
 } from '../services/billingAutomation.service';
+import { getSoftDeletedSets } from '../utils/restoreBinFilter';
 
 export class UnitController {
   async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -17,7 +18,9 @@ export class UnitController {
         return sendSuccess({ res, data: [] });
       }
 
-      const units = await prisma.unit.findMany({
+      const softDeleted = await getSoftDeletedSets(companyId);
+
+      const rawUnits = await prisma.unit.findMany({
         where: {
           property: {
             status: { notIn: ['Inactive', 'Deleted'] },
@@ -39,6 +42,7 @@ export class UnitController {
           },
         },
       });
+      const units = rawUnits.filter((u: any) => !softDeleted.units.has(u.id) && !softDeleted.properties.has(u.propertyId));
       return sendSuccess({ res, data: units });
     } catch (error) {
       next(error);
