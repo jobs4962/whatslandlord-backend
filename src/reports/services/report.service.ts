@@ -1,6 +1,7 @@
 import { ReportRepository } from '../repositories/report.repository';
 import prisma from '../../config/database';
 import { AppError } from '../../utils/appError';
+import { getSoftDeletedSets, isDeletedUnitRecord } from '../../utils/restoreBinFilter';
 
 export class ReportService {
   private reportRepository: ReportRepository;
@@ -701,6 +702,7 @@ export class ReportService {
     // 3. Process Completed / Closed Work Orders & Service Requests as Operating Expenses (no Open/InProgress/Estimated/Deleted items)
     const seenExpenseIds = new Set<string>();
     const softDeletedUnitsSet = new Set(softDeleted.units);
+    const softDeletedSets = await getSoftDeletedSets(companyId);
 
     workOrders.forEach((wo: any) => {
       if (!wo || !wo.id || seenExpenseIds.has(wo.id) || softDeletedWorkOrdersSet.has(wo.id)) return;
@@ -714,7 +716,7 @@ export class ReportService {
       if (cost <= 0) return;
 
       const matchedUnit = resolveUnitFromPropAndNumber(wo.propertyId, wo.unitNumber);
-      if (matchedUnit && softDeletedUnitsSet.has(matchedUnit.id)) return;
+      if ((matchedUnit && softDeletedUnitsSet.has(matchedUnit.id)) || isDeletedUnitRecord(softDeletedSets, wo.propertyId, wo.unitNumber)) return;
       seenExpenseIds.add(wo.id);
 
       const categoryName = wo.vendor?.serviceType
@@ -747,7 +749,7 @@ export class ReportService {
       }
 
       const matchedUnit = resolveUnitFromPropAndNumber(sr.propertyId, sr.unitNumber);
-      if (matchedUnit && softDeletedUnitsSet.has(matchedUnit.id)) {
+      if ((matchedUnit && softDeletedUnitsSet.has(matchedUnit.id)) || isDeletedUnitRecord(softDeletedSets, sr.propertyId, sr.unitNumber)) {
         return;
       }
 
