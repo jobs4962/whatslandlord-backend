@@ -1,9 +1,11 @@
 import { Response, NextFunction } from 'express';
+import bcrypt from 'bcrypt';
 import prisma from '../config/database';
 import { sendSuccess } from '../utils/apiResponse';
 import { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import { AppError } from '../utils/appError';
 import { getSoftDeletedSets } from '../utils/restoreBinFilter';
+import { emailService } from '../services/email.service';
 import {
   getNewYorkDate,
   parseDateUTC,
@@ -1008,6 +1010,292 @@ export class UnitController {
           skippedCount: skippedDuplicates.length,
         },
       });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * Atomic 1-call creation for an Occupied unit + Tenant + Lease + Monthly Invoices/Payments.
+   * Rolls back completely if any step fails so partial Occupied units are never created.
+   */
+  async createOccupied(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      const { unit = {}, tenant = {}, billingEntries = [] } = req.body || {};
+      const companyId = req.user?.companyId;
+
+      if (!unit.unitNumber || !String(unit.unitNumber).trim()) {
+        throw new AppError('Unit Number is required.', 400, 'VALIDATION_ERROR');
+      }
+      if (!tenant.firstName || !String(tenant.firstName).trim() || !tenant.lastName || !String(tenant.lastName).trim()) {
+        throw new AppError('Resident first and last name are required.', 400, 'VALIDATION_ERROR');
+      }
+
+      if (companyId) {
+        const company = await prisma.company.findUnique({ where: { id: companyId } });
+        if (company) {
+          const totalUnitsCount = await prisma.unit.count({
+            where: { property: { companyId } },
+          });
+          const maxUnitsLimit = company.maxUnits || 500;
+          if (totalUnitsCount >= maxUnitsLimit) {
+            throw new AppError(
+              `Unit creation limit reached! Your plan (${company.planName}) permits up to ${maxUnitsLimit} units. Please upgrade your subscription plan.`,
+              403,
+              'PLAN_LIMIT_EXCEEDED'
+            );
+          }
+        }
+      }
+
+      let targetPropertyId = unit.propertyId;
+      let property = null;
+      if (targetPropertyId) {
+        property = await prisma.property.findFirst({
+          where: companyId ? { id: targetPropertyId, companyId } : { id: targetPropertyId },
+        });
+        if (!property) {
+          throw new AppError('Property not found.', 404, 'NOT_FOUND');
+        }
+      } else {
+        property = await prisma.property.findFirst({
+          where: companyId ? { companyId } : {},
+        });
+        if (!property) {
+          throw new AppError('Please create a property before adding units.', 404, 'NOT_FOUND');
+        }
+      }
+      targetPropertyId = property.id;
+      const unitNumTrimmed = String(unit.unitNumber).trim();
+
+      let finalBuildingId = unit.buildingId;
+      if (finalBuildingId) {
+        const existingBuilding = await prisma.building.findFirst({
+          where: companyId ? { id: finalBuildingId, property: { companyId } } : { id: finalBuildingId },
+          include: { property: true },
+        });
+        if (!existingBuilding) {
+          finalBuildingId = undefined;
+        } else if (existingBuilding.unitsCount > 0) {
+          const currentUnitsCount = await prisma.unit.count({ where: { buildingId: finalBuildingId } });
+          if (currentUnitsCount >= existingBuilding.unitsCount) {
+            const propName = property?.name || existingBuilding.property?.name || 'Property';
+            throw new AppError(`Cannot add unit. Property '${propName}' is restricted to a maximum of ${existingBuilding.unitsCount} units.`, 400, 'PROPERTY_CAPACITY_REACHED');
+          }
+        }
+      }
+
+      if (!finalBuildingId) {
+        let building = await prisma.building.findFirst({ where: { propertyId: targetPropertyId } });
+        if (!building) {
+          building = await prisma.building.create({
+            data: {
+              propertyId: targetPropertyId,
+              name: 'Main Building',
+              floors: 1,
+              unitsCount: 1,
+            },
+          });
+        }
+        finalBuildingId = building.id;
+        if (building.unitsCount > 0) {
+          const currentUnitsCount = await prisma.unit.count({ where: { buildingId: finalBuildingId } });
+          if (currentUnitsCount >= building.unitsCount) {
+            throw new AppError(`Cannot add unit. Property '${property.name}' is restricted to a maximum of ${building.unitsCount} units.`, 400, 'PROPERTY_CAPACITY_REACHED');
+          }
+        }
+      }
+
+      const existingUnit = await prisma.unit.findFirst({
+        where: { propertyId: targetPropertyId, unitNumber: unitNumTrimmed },
+      });
+      if (existingUnit) {
+        throw new AppError(`Unit "${unitNumTrimmed}" already exists in this property.`, 400, 'DUPLICATE_UNIT');
+      }
+
+      const normEmail = tenant.email ? String(tenant.email).toLowerCase().trim() : '';
+      const rawPassword = tenant.password ? String(tenant.password).trim() : '';
+      const passwordHash = rawPassword ? await bcrypt.hash(rawPassword, 10) : null;
+
+      let existingTenant: any = null;
+      let existingUser: any = null;
+      if (normEmail) {
+        existingTenant = await prisma.tenant.findFirst({ where: { email: normEmail } });
+        existingUser = await prisma.user.findFirst({ where: { email: normEmail } });
+        if (!existingTenant && existingUser) {
+          const [activeCompany, activeOwner] = await Promise.all([
+            prisma.company.findFirst({ where: { email: normEmail } }),
+            prisma.owner.findFirst({ where: { email: normEmail } }),
+          ]);
+          if (activeCompany || activeOwner) {
+            throw new AppError('Email address is already registered.', 400, 'DUPLICATE_EMAIL');
+          }
+        }
+      }
+
+      const result = await prisma.$transaction(
+        async (tx) => {
+          const createdUnit = await tx.unit.create({
+            data: {
+              propertyId: targetPropertyId,
+              buildingId: finalBuildingId,
+              unitNumber: unitNumTrimmed,
+              floor: parseInt(String(unit.floor || '1')),
+              bedrooms: parseInt(String(unit.bedrooms || '1')),
+              bathrooms: parseFloat(String(unit.bathrooms || '1.0')),
+              squareFootage: parseFloat(String(unit.squareFootage || '0')),
+              rentAmount: parseFloat(String(unit.rentAmount || '0')),
+              securityDeposit: parseFloat(String(unit.securityDeposit || '0')),
+              availabilityDate: new Date(unit.availabilityDate || Date.now()),
+              status: unit.status || 'Occupied',
+              isLateFeeEnabled: unit.isLateFeeEnabled !== undefined ? Boolean(unit.isLateFeeEnabled) : false,
+              lateFeeType: unit.lateFeeType || 'FLAT',
+              lateFeeAmount: unit.lateFeeAmount !== undefined && unit.lateFeeAmount !== null && unit.lateFeeAmount !== '' ? parseFloat(String(unit.lateFeeAmount)) : null,
+              lateFeeGraceDays: unit.lateFeeGraceDays !== undefined && unit.lateFeeGraceDays !== null && unit.lateFeeGraceDays !== '' ? parseInt(String(unit.lateFeeGraceDays)) : null,
+            },
+          });
+
+          const tenantData: any = {
+            firstName: String(tenant.firstName).trim(),
+            lastName: String(tenant.lastName).trim(),
+            email: normEmail || null,
+            phone: tenant.phone || null,
+            unitId: createdUnit.id,
+            status: 'Active',
+            companyId,
+            dob: tenant.dob || null,
+            nationality: tenant.nationality || tenant.gender || null,
+            idType: tenant.idType || null,
+            idNumber: tenant.idNumber || null,
+            emergencyName: tenant.emergencyName || null,
+            emergencyRelationship: tenant.emergencyRelationship || null,
+            emergencyPhone: tenant.emergencyPhone || null,
+            employer: tenant.employer || null,
+            position: tenant.position || null,
+            monthlyIncome: tenant.monthlyIncome ? Number(tenant.monthlyIncome) : null,
+            employmentStatus: tenant.employmentStatus || null,
+            currentAddress: tenant.currentAddress || null,
+            preferredName: tenant.preferredName || null,
+            altPhone: tenant.altPhone || null,
+            moveInDate: tenant.moveInDate || null,
+            invoiceStartDate: tenant.invoiceStartDate || tenant.moveInDate || null,
+            gender: tenant.gender || null,
+            previousBalance: tenant.previousBalance !== undefined && tenant.previousBalance !== '' ? Number(tenant.previousBalance) : 0,
+            openingBalance: tenant.openingBalance !== undefined && tenant.openingBalance !== '' ? Number(tenant.openingBalance) : (tenant.previousBalance ? Number(tenant.previousBalance) : 0),
+          };
+
+          let savedTenant: any;
+          if (existingTenant) {
+            savedTenant = await (tx.tenant.update as any)({
+              where: { id: existingTenant.id },
+              data: tenantData,
+            });
+          } else {
+            if (existingUser && normEmail) {
+              await tx.user.deleteMany({ where: { email: normEmail } });
+            }
+            savedTenant = await (tx.tenant.create as any)({
+              data: tenantData,
+            });
+
+            if (passwordHash && normEmail) {
+              let role = await tx.role.findFirst({ where: { name: 'Tenant' } });
+              if (!role) {
+                role = await tx.role.create({ data: { name: 'Tenant', description: 'Tenant role' } });
+              }
+              await tx.user.create({
+                data: {
+                  email: normEmail,
+                  passwordHash,
+                  firstName: tenantData.firstName || 'Tenant',
+                  lastName: tenantData.lastName || 'User',
+                  phone: tenantData.phone || null,
+                  roleId: role.id,
+                  companyId,
+                },
+              });
+            }
+          }
+
+          const startDate = tenant.moveInDate && !isNaN(new Date(tenant.moveInDate).getTime())
+            ? new Date(tenant.moveInDate)
+            : new Date();
+          const endDate = new Date(startDate);
+          endDate.setFullYear(endDate.getFullYear() + 1);
+
+          const createdLease = await tx.lease.create({
+            data: {
+              tenantId: savedTenant.id,
+              propertyId: targetPropertyId,
+              unitId: createdUnit.id,
+              startDate,
+              endDate,
+              rentAmount: parseFloat(String(unit.rentAmount || '0')),
+              depositAmount: parseFloat(String(unit.securityDeposit || '0')),
+              status: 'Active',
+              companyId,
+            },
+          });
+
+          const tenantFullName = `${tenantData.firstName} ${tenantData.lastName}`.trim();
+          const entries = Array.isArray(billingEntries) ? billingEntries : [];
+          for (const entry of entries) {
+            const invAmount = Number(entry.amount || 0);
+            const paidAmt = Number(entry.paidAmount || 0);
+            const balAmt = entry.balance !== undefined ? Number(entry.balance) : Math.max(0, invAmount - paidAmt);
+            const dueStr = entry.dueDate ? String(entry.dueDate).split('T')[0] : new Date().toISOString().split('T')[0];
+
+            await tx.invoice.create({
+              data: {
+                tenantId: savedTenant.id,
+                tenantName: tenantFullName,
+                propertyId: targetPropertyId,
+                propertyName: property.name || unit.propertyName || 'Property',
+                unitNumber: unitNumTrimmed,
+                dueDate: dueStr,
+                amount: invAmount,
+                paidAmount: paidAmt,
+                balance: balAmt,
+                status: entry.status || (paidAmt >= invAmount ? 'Paid' : paidAmt > 0 ? 'Partially Paid' : 'Overdue'),
+                lineItems: JSON.stringify(entry.lineItems || []),
+                companyId,
+              },
+            });
+
+            if (paidAmt > 0) {
+              const dueDt = new Date(dueStr);
+              const safeDt = isNaN(dueDt.getTime()) ? new Date() : dueDt;
+              await tx.rentPayment.create({
+                data: {
+                  tenantId: savedTenant.id,
+                  propertyId: targetPropertyId,
+                  unitId: createdUnit.id,
+                  leaseId: createdLease.id,
+                  amount: paidAmt,
+                  dueDate: safeDt,
+                  paidDate: safeDt,
+                  status: entry.paymentStatus || (entry.status === 'Partially Paid' ? 'PartiallyPaid' : 'Paid'),
+                  paymentMethod: entry.paymentMethod || (entry.status === 'Partially Paid' ? 'Offline_Partial' : 'Offline'),
+                  referenceNumber: `RCP-OCCUPIED-${Math.floor(100000 + Math.random() * 900000)}`,
+                  createdBy: 'Manager',
+                  companyId,
+                },
+              });
+            }
+          }
+
+          return { unit: createdUnit, tenant: savedTenant, lease: createdLease };
+        },
+        { timeout: 20000 }
+      );
+
+      if (companyId && normEmail && !existingTenant) {
+        emailService.sendTenantWelcomeEmail(companyId, result.tenant, rawPassword).catch((err) => {
+          console.error('[CreateOccupied Email Trigger] Error:', err);
+        });
+      }
+
+      return sendSuccess({ res, statusCode: 201, data: result });
     } catch (error) {
       next(error);
     }
