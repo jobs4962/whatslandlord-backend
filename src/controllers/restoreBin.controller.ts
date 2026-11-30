@@ -121,6 +121,206 @@ export class RestoreBinController {
     }
   }
 
+  async getDetails(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      await RestoreBinController.ensureTable();
+      const id = req.params.id as string;
+      const companyId = req.user?.companyId;
+
+      const rows: any[] = await prisma.$queryRawUnsafe(
+        `SELECT * FROM restore_bin WHERE id = ? ${companyId ? 'AND (companyId = ? OR companyId IS NULL)' : ''} LIMIT 1`,
+        ...(companyId ? [id, companyId] : [id])
+      );
+
+      if (!rows || rows.length === 0) {
+        throw new AppError('Restore bin item not found.', 404, 'NOT_FOUND');
+      }
+
+      const item = rows[0];
+      let snapshot: any = {};
+      try {
+        snapshot = item.data ? JSON.parse(item.data) : {};
+      } catch {
+        snapshot = {};
+      }
+
+      const entityType = String(item.entityType || '').toLowerCase().replace(/[\s_-]/g, '');
+      const entityId = String(item.entityId || '');
+
+      let invoices: any[] = [];
+      let payments: any[] = [];
+      let maintenance: any[] = [];
+
+      if (entityType === 'unit') {
+        const unit = await prisma.unit.findUnique({
+          where: { id: entityId },
+          include: { property: true },
+        }).catch(() => null);
+
+        const propId = unit?.propertyId || snapshot?.propertyId;
+        const unitNum = String(unit?.unitNumber || snapshot?.unitNumber || '').trim();
+        const bareUnit = unitNum.replace(/^unit\s+/i, '').trim();
+        const unitVariants = Array.from(new Set([unitNum, bareUnit, bareUnit ? `Unit ${bareUnit}` : ''].filter(Boolean)));
+
+        const [invRes, payRes, srRes] = await Promise.all([
+          propId && unitVariants.length > 0
+            ? prisma.invoice.findMany({
+                where: { propertyId: propId, unitNumber: { in: unitVariants }, ...(companyId ? { companyId } : {}) },
+                orderBy: { dueDate: 'desc' },
+              }).catch(() => [])
+            : [],
+          prisma.rentPayment.findMany({
+            where: { unitId: entityId, ...(companyId ? { companyId } : {}) },
+            include: { tenant: { select: { firstName: true, lastName: true } } },
+            orderBy: { paidDate: 'desc' },
+          }).catch(() => []),
+          propId && unitVariants.length > 0
+            ? prisma.serviceRequest.findMany({
+                where: { propertyId: propId, unitNumber: { in: unitVariants }, ...(companyId ? { companyId } : {}) },
+                orderBy: { createdAt: 'desc' },
+              }).catch(() => [])
+            : [],
+        ]);
+        invoices = invRes;
+        payments = payRes;
+        maintenance = srRes;
+      } else if (entityType === 'tenant') {
+        const [invRes, payRes, srRes] = await Promise.all([
+          prisma.invoice.findMany({
+            where: { tenantId: entityId, ...(companyId ? { companyId } : {}) },
+            orderBy: { dueDate: 'desc' },
+          }).catch(() => []),
+          prisma.rentPayment.findMany({
+            where: { tenantId: entityId, ...(companyId ? { companyId } : {}) },
+            include: { tenant: { select: { firstName: true, lastName: true } } },
+            orderBy: { paidDate: 'desc' },
+          }).catch(() => []),
+          prisma.serviceRequest.findMany({
+            where: { tenantId: entityId, ...(companyId ? { companyId } : {}) },
+            orderBy: { createdAt: 'desc' },
+          }).catch(() => []),
+        ]);
+        invoices = invRes;
+        payments = payRes;
+        maintenance = srRes;
+      } else if (entityType === 'property') {
+        const [invRes, payRes, srRes] = await Promise.all([
+          prisma.invoice.findMany({
+            where: { propertyId: entityId, ...(companyId ? { companyId } : {}) },
+            orderBy: { dueDate: 'desc' },
+          }).catch(() => []),
+          prisma.rentPayment.findMany({
+            where: { propertyId: entityId, ...(companyId ? { companyId } : {}) },
+            include: { tenant: { select: { firstName: true, lastName: true } } },
+            orderBy: { paidDate: 'desc' },
+          }).catch(() => []),
+          prisma.serviceRequest.findMany({
+            where: { propertyId: entityId, ...(companyId ? { companyId } : {}) },
+            orderBy: { createdAt: 'desc' },
+          }).catch(() => []),
+        ]);
+        invoices = invRes;
+        payments = payRes;
+        maintenance = srRes;
+      } else if (entityType === 'lease') {
+        const payRes = await prisma.rentPayment.findMany({
+          where: { leaseId: entityId, ...(companyId ? { companyId } : {}) },
+          include: { tenant: { select: { firstName: true, lastName: true } } },
+          orderBy: { paidDate: 'desc' },
+        }).catch(() => []);
+        payments = payRes;
+        if (snapshot?.tenantId && snapshot?.propertyId) {
+          invoices = await prisma.invoice.findMany({
+            where: { tenantId: snapshot.tenantId, propertyId: snapshot.propertyId, ...(companyId ? { companyId } : {}) },
+            orderBy: { dueDate: 'desc' },
+          }).catch(() => []);
+        }
+      } else if (entityType === 'invoice') {
+        const inv = await prisma.invoice.findUnique({ where: { id: entityId } }).catch(() => null);
+        if (inv) {
+          invoices = [inv];
+        } else if (snapshot?.id || snapshot?.amount !== undefined) {
+          invoices = [snapshot];
+        }
+      } else if (entityType === 'workorder' || entityType === 'servicerequest') {
+        if (entityType === 'servicerequest') {
+          const sr = await prisma.serviceRequest.findUnique({ where: { id: entityId } }).catch(() => null);
+          maintenance = sr ? [sr] : (snapshot?.title ? [snapshot] : []);
+        } else {
+          const wo = await prisma.workOrder.findUnique({ where: { id: entityId } }).catch(() => null);
+          maintenance = wo ? [wo] : (snapshot?.title ? [snapshot] : []);
+        }
+      }
+
+      const activeInvoices = invoices.filter((i: any) => !['Cancelled', 'Void'].includes(String(i.status || '')));
+      const totalInvoiced = Number(activeInvoices.reduce((s: number, i: any) => s + Number(i.amount || 0), 0).toFixed(2));
+      const totalOutstanding = Number(
+        activeInvoices.reduce((s: number, i: any) => {
+          if (String(i.status || '').toLowerCase() === 'paid') return s;
+          const bal = i.balance !== null && i.balance !== undefined
+            ? Number(i.balance)
+            : Math.max(0, Number(i.amount || 0) - Number(i.paidAmount || 0));
+          return s + Math.max(0, bal);
+        }, 0).toFixed(2)
+      );
+      const clearedPayments = payments.filter((p: any) => ['Paid', 'PartiallyPaid', 'Partially Paid', 'Completed'].includes(String(p.status || '')));
+      const totalPaid = Number(clearedPayments.reduce((s: number, p: any) => s + Number(p.amount || 0), 0).toFixed(2));
+
+      return sendSuccess({
+        res,
+        data: {
+          item: {
+            id: item.id,
+            entityType: item.entityType,
+            entityId: item.entityId,
+            title: item.title,
+            subtitle: item.subtitle,
+            deletedBy: item.deletedBy || 'Property Manager',
+            deletedAt: item.deletedAt,
+          },
+          snapshot,
+          summary: {
+            totalInvoiced,
+            totalPaid,
+            totalOutstanding,
+            invoiceCount: activeInvoices.length,
+            paymentCount: clearedPayments.length,
+            maintenanceCount: maintenance.length,
+          },
+          invoices: activeInvoices.map((i: any) => ({
+            id: i.id,
+            tenantName: i.tenantName || 'Resident',
+            unitNumber: i.unitNumber || '',
+            dueDate: i.dueDate ? String(i.dueDate).split('T')[0] : 'N/A',
+            amount: Number(i.amount || 0),
+            paidAmount: Number(i.paidAmount || 0),
+            balance: i.balance !== null && i.balance !== undefined ? Number(i.balance) : Math.max(0, Number(i.amount || 0) - Number(i.paidAmount || 0)),
+            status: i.status || 'Overdue',
+          })),
+          payments: payments.map((p: any) => ({
+            id: p.id,
+            tenantName: p.tenant ? `${p.tenant.firstName || ''} ${p.tenant.lastName || ''}`.trim() : (p.tenantName || 'Resident'),
+            paidDate: p.paidDate ? new Date(p.paidDate).toISOString().split('T')[0] : (p.dueDate ? new Date(p.dueDate).toISOString().split('T')[0] : 'N/A'),
+            amount: Number(p.amount || 0),
+            paymentMethod: p.paymentMethod || 'Offline',
+            referenceNumber: p.referenceNumber || '',
+            status: p.status || 'Paid',
+          })),
+          maintenance: maintenance.map((m: any) => ({
+            id: m.id,
+            title: m.title || 'Maintenance Request',
+            priority: m.priority || 'Medium',
+            status: m.status || 'Open',
+            cost: Number(m.actualCost ?? m.labourCost ?? m.cost ?? 0) + Number(m.extraExpenses || 0) + Number(m.materialsCost || 0),
+            createdAt: m.createdAt ? new Date(m.createdAt).toISOString().split('T')[0] : 'N/A',
+          })),
+        },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async softDelete(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
       await RestoreBinController.ensureTable();
