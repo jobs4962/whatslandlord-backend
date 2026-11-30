@@ -3,6 +3,7 @@ import prisma from '../config/database';
 import { sendSuccess } from '../utils/apiResponse';
 import { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import { AppError } from '../utils/appError';
+import { getSoftDeletedSets } from '../utils/restoreBinFilter';
 import {
   getNewYorkDate,
   parseDateUTC,
@@ -17,7 +18,9 @@ export class UnitController {
         return sendSuccess({ res, data: [] });
       }
 
-      const units = await prisma.unit.findMany({
+      const softDeleted = await getSoftDeletedSets(companyId);
+
+      const rawUnits = await prisma.unit.findMany({
         where: {
           property: {
             status: { notIn: ['Inactive', 'Deleted'] },
@@ -39,6 +42,12 @@ export class UnitController {
           },
         },
       });
+      const units = rawUnits.filter(
+        (u: any) =>
+          !softDeleted.units.has(u.id) &&
+          !softDeleted.properties.has(u.propertyId) &&
+          !softDeleted.inactiveProperties.has(u.propertyId)
+      );
       return sendSuccess({ res, data: units });
     } catch (error) {
       next(error);

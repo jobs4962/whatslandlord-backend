@@ -1,4 +1,5 @@
 import prisma from '../../config/database';
+import { getSoftDeletedSets, isDeletedUnitRecord } from '../../utils/restoreBinFilter';
 
 export class ReportRepository {
   // Helper: Fetch soft-deleted entity IDs from restore_bin so soft-deleted records are never counted
@@ -845,7 +846,9 @@ export class ReportRepository {
       srWhere.createdAt = dateFilter;
     }
 
-    const [allWorkOrders, allServiceRequests] = await Promise.all([
+    const softDeleted = await getSoftDeletedSets(params.companyId);
+
+    const [rawWorkOrders, rawServiceRequests] = await Promise.all([
       prisma.workOrder.findMany({
         where: woWhere,
         include: {
@@ -857,6 +860,22 @@ export class ReportRepository {
         where: srWhere,
       }),
     ]);
+
+    const allWorkOrders = rawWorkOrders.filter((w: any) => {
+      if (softDeleted.workOrders.has(w.id)) return false;
+      if (w.propertyId && (softDeleted.properties.has(w.propertyId) || softDeleted.inactiveProperties.has(w.propertyId))) return false;
+      if (w.property && ['Inactive', 'Deleted'].includes(w.property.status)) return false;
+      if (isDeletedUnitRecord(softDeleted, w.propertyId, w.unitNumber)) return false;
+      return true;
+    });
+
+    const allServiceRequests = rawServiceRequests.filter((sr: any) => {
+      if (softDeleted.serviceRequests.has(sr.id)) return false;
+      if (sr.propertyId && (softDeleted.properties.has(sr.propertyId) || softDeleted.inactiveProperties.has(sr.propertyId))) return false;
+      if (sr.tenantId && softDeleted.tenants.has(sr.tenantId)) return false;
+      if (isDeletedUnitRecord(softDeleted, sr.propertyId, sr.unitNumber)) return false;
+      return true;
+    });
 
     const formattedWOs = allWorkOrders.map((w: any) => {
       const est = Number(w.estimatedCost || 0);
