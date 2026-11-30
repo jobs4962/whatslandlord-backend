@@ -3,6 +3,7 @@ import prisma from '../config/database.js';
 import { sendSuccess } from '../utils/apiResponse.js';
 import { AuthenticatedRequest } from '../middlewares/auth.middleware.js';
 import { createNotification } from '../services/notification.helper.js';
+import { getSoftDeletedSets } from '../utils/restoreBinFilter.js';
 
 export class WorkOrderController {
   async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -12,17 +13,31 @@ export class WorkOrderController {
         return sendSuccess({ res, data: [] });
       }
 
+      const softDeleted = await getSoftDeletedSets(companyId);
+
       // 1. Fetch WorkOrders
-      const workOrders = await prisma.workOrder.findMany({
+      const rawWorkOrders = await prisma.workOrder.findMany({
         where: { companyId },
         include: { property: true, vendor: true },
         orderBy: { createdAt: 'desc' },
       });
+      const workOrders = rawWorkOrders.filter((wo: any) => {
+        if (softDeleted.workOrders.has(wo.id)) return false;
+        if (wo.propertyId && (softDeleted.properties.has(wo.propertyId) || softDeleted.inactiveProperties.has(wo.propertyId))) return false;
+        if (wo.property && ['Inactive', 'Deleted'].includes(wo.property.status)) return false;
+        return true;
+      });
 
       // 2. Fetch ServiceRequests
-      const serviceRequests = await prisma.serviceRequest.findMany({
+      const rawServiceRequests = await prisma.serviceRequest.findMany({
         where: { companyId },
         orderBy: { createdAt: 'desc' },
+      });
+      const serviceRequests = rawServiceRequests.filter((sr: any) => {
+        if (softDeleted.serviceRequests.has(sr.id)) return false;
+        if (sr.propertyId && (softDeleted.properties.has(sr.propertyId) || softDeleted.inactiveProperties.has(sr.propertyId))) return false;
+        if (sr.tenantId && softDeleted.tenants.has(sr.tenantId)) return false;
+        return true;
       });
 
       const formattedWorkOrders = workOrders.map((wo: any, index: number) => {

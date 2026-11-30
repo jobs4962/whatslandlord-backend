@@ -3,6 +3,7 @@ import prisma from '../config/database';
 import { sendSuccess } from '../utils/apiResponse';
 import { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import { createNotification } from '../services/notification.helper';
+import { getSoftDeletedSets } from '../utils/restoreBinFilter';
 
 class ServiceRequestController {
   async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -11,9 +12,16 @@ class ServiceRequestController {
       if (!companyId) {
         return sendSuccess({ res, data: [] });
       }
-      let requests = await prisma.serviceRequest.findMany({
+      const softDeleted = await getSoftDeletedSets(companyId);
+      const rawRequests = await prisma.serviceRequest.findMany({
         where: { companyId },
         orderBy: { createdAt: 'desc' },
+      });
+      const requests = rawRequests.filter((r: any) => {
+        if (softDeleted.serviceRequests.has(r.id)) return false;
+        if (r.propertyId && (softDeleted.properties.has(r.propertyId) || softDeleted.inactiveProperties.has(r.propertyId))) return false;
+        if (r.tenantId && softDeleted.tenants.has(r.tenantId)) return false;
+        return true;
       });
 
 

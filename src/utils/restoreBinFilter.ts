@@ -1,0 +1,62 @@
+import prisma from '../config/database';
+
+export interface SoftDeletedSets {
+  properties: Set<string>;
+  units: Set<string>;
+  tenants: Set<string>;
+  workOrders: Set<string>;
+  serviceRequests: Set<string>;
+  inactiveProperties: Set<string>;
+}
+
+/**
+ * Fetches soft-deleted IDs from restore_bin and inactive/deleted property IDs
+ * so maintenance list/dashboard queries exclude deleted records consistently.
+ */
+export async function getSoftDeletedSets(companyId?: string): Promise<SoftDeletedSets> {
+  const sets: SoftDeletedSets = {
+    properties: new Set<string>(),
+    units: new Set<string>(),
+    tenants: new Set<string>(),
+    workOrders: new Set<string>(),
+    serviceRequests: new Set<string>(),
+    inactiveProperties: new Set<string>(),
+  };
+
+  try {
+    const rows: any[] = await prisma.$queryRawUnsafe(
+      `SELECT entityType, entityId FROM restore_bin ${companyId ? 'WHERE companyId = ? OR companyId IS NULL' : ''}`,
+      ...(companyId ? [companyId] : [])
+    );
+    for (const r of rows || []) {
+      const type = String(r.entityType || '').toLowerCase().replace(/[\s_-]/g, '');
+      const id = String(r.entityId || '');
+      if (!id) continue;
+      if (type === 'property') sets.properties.add(id);
+      else if (type === 'unit') sets.units.add(id);
+      else if (type === 'tenant') sets.tenants.add(id);
+      else if (type === 'workorder') sets.workOrders.add(id);
+      else if (type === 'servicerequest') sets.serviceRequests.add(id);
+    }
+  } catch {
+    // restore_bin table may not exist yet; ignore safely
+  }
+
+  try {
+    const inactiveProps = await prisma.property.findMany({
+      where: {
+        ...(companyId ? { companyId } : {}),
+        status: { in: ['Inactive', 'Deleted'] as any },
+      },
+      select: { id: true },
+    });
+    for (const p of inactiveProps) {
+      sets.inactiveProperties.add(p.id);
+    }
+  } catch {
+    // ignore safely
+  }
+
+  return sets;
+}
+
