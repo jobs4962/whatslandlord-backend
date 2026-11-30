@@ -404,7 +404,7 @@ export class RestoreBinController {
           }).catch(() => {});
           await prisma.tenant.updateMany({
             where: { unitId: entityId },
-            data: { unitId: null },
+            data: { unitId: null, previousBalance: 0, openingBalance: 0 },
           }).catch(() => {});
         } else if (entityType === 'Tenant') {
           const tenantRec = await prisma.tenant.findUnique({

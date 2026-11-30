@@ -36,6 +36,23 @@ export class TenantController {
         },
       });
 
+      const calcBalanceDue = (invs: any[]) =>
+        Number(
+          invs
+            .reduce((sum: number, inv: any) => {
+              const st = String(inv?.status || '').toLowerCase().trim();
+              if (['paid', 'fully paid', 'fullypaid', 'cancelled', 'void', 'draft'].includes(st)) {
+                return sum;
+              }
+              const bal =
+                inv.balance !== null && inv.balance !== undefined
+                  ? Number(inv.balance)
+                  : Math.max(0, Number(inv.amount || 0) - Number(inv.paidAmount || 0));
+              return sum + Math.max(0, bal);
+            }, 0)
+            .toFixed(2)
+        );
+
       const tenants = rawTenants
         .filter((t: any) => !softDeleted.tenants.has(t.id))
         .map((t: any) => {
@@ -51,6 +68,7 @@ export class TenantController {
             unitId: isUnitDeleted ? null : t.unitId,
             unit: isUnitDeleted ? null : t.unit,
             invoices: filteredInvoices,
+            balanceDue: calcBalanceDue(filteredInvoices),
           };
         });
 
@@ -261,6 +279,22 @@ export class TenantController {
         (l: any) => !(l.unitId && softDeleted.units.has(l.unitId))
       );
 
+      const balanceDue = Number(
+        filteredInvoices
+          .reduce((sum: number, inv: any) => {
+            const st = String(inv?.status || '').toLowerCase().trim();
+            if (['paid', 'fully paid', 'fullypaid', 'cancelled', 'void', 'draft'].includes(st)) {
+              return sum;
+            }
+            const bal =
+              inv.balance !== null && inv.balance !== undefined
+                ? Number(inv.balance)
+                : Math.max(0, Number(inv.amount || 0) - Number(inv.paidAmount || 0));
+            return sum + Math.max(0, bal);
+          }, 0)
+          .toFixed(2)
+      );
+
       return sendSuccess({
         res,
         data: {
@@ -269,6 +303,7 @@ export class TenantController {
           unit: isUnitDeleted ? null : tenant.unit,
           invoices: filteredInvoices,
           leases: filteredLeases,
+          balanceDue,
         },
       });
     } catch (error) {
