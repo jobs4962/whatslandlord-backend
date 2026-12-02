@@ -2,48 +2,15 @@ import { Request, Response, NextFunction } from 'express';
 import prisma from '../config/database';
 import { sendSuccess } from '../utils/apiResponse';
 import { AuthenticatedRequest } from '../middlewares/auth.middleware';
+import { getSoftDeletedSets } from '../utils/restoreBinFilter';
 
 export class DashboardController {
   async getMetrics(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
       const companyId = req.user?.companyId;
 
-      const totalProperties = await prisma.property.count({
-        where: {
-          ...(companyId ? { companyId } : {}),
-          status: { notIn: ['Inactive', 'Draft', 'Deleted'] },
-        },
-      });
-      const rawTotalUnits = await prisma.unit.count({
-        where: {
-          property: {
-            status: { notIn: ['Inactive', 'Deleted'] },
-            ...(companyId ? { companyId } : {}),
-          },
-        },
-      });
-      
-      const occupiedUnits = await prisma.unit.count({
-        where: {
-          status: 'Occupied',
-          property: {
-            status: { notIn: ['Inactive', 'Deleted'] },
-            ...(companyId ? { companyId } : {}),
-          },
-        },
-      });
-      const vacantUnits = await prisma.unit.count({
-        where: {
-          status: 'Vacant',
-          property: {
-            status: { notIn: ['Inactive', 'Deleted'] },
-            ...(companyId ? { companyId } : {}),
-          },
-        },
-      });
-
-      const totalUnits = Math.max(rawTotalUnits, occupiedUnits + vacantUnits);
-      const occupancyRate = totalUnits > 0 ? Math.min(100, parseFloat(((occupiedUnits / totalUnits) * 100).toFixed(1))) : 0;
+      // Respect soft-deleted records in restore_bin
+      const softDeleted = await getSoftDeletedSets(companyId);
 
       // Fetch active properties, active units, and active leases for accurate revenue & pending rent sync
       const activePropertiesList = await prisma.property.findMany({
@@ -53,48 +20,31 @@ export class DashboardController {
         },
         select: { id: true, name: true },
       });
-      const activePropertyIds = new Set(activePropertiesList.map((p) => p.id));
+      const nonDeletedProperties = activePropertiesList.filter((p) => !softDeleted.properties.has(p.id));
+      const totalProperties = nonDeletedProperties.length;
+      const activePropertyIds = new Set(nonDeletedProperties.map((p) => p.id));
       const activePropertyNames = new Set(
-        activePropertiesList.map((p) => String(p.name || '').toLowerCase().trim()).filter(Boolean)
+        nonDeletedProperties.map((p) => String(p.name || '').toLowerCase().trim()).filter(Boolean)
       );
-
-      // Respect soft-deleted records in restore_bin
-      const softDeleted = {
-        properties: new Set<string>(),
-        units: new Set<string>(),
-        tenants: new Set<string>(),
-        invoices: new Set<string>(),
-      };
-      try {
-        const rows: any[] = await prisma.$queryRawUnsafe(
-          `SELECT entityType, entityId FROM restore_bin ${companyId ? 'WHERE companyId = ? OR companyId IS NULL' : ''}`,
-          ...(companyId ? [companyId] : [])
-        );
-        for (const r of rows || []) {
-          const type = String(r.entityType || '').toLowerCase().replace(/[\s_-]/g, '');
-          const id = String(r.entityId || '');
-          if (!id) continue;
-          if (type === 'property') softDeleted.properties.add(id);
-          else if (type === 'unit') softDeleted.units.add(id);
-          else if (type === 'tenant') softDeleted.tenants.add(id);
-          else if (type === 'invoice') softDeleted.invoices.add(id);
-        }
-      } catch {
-        // restore_bin table may not exist yet; ignore safely
-      }
 
       const activeUnitsList = await prisma.unit.findMany({
         where: {
-          propertyId: { in: Array.from(activePropertyIds).filter((id) => !softDeleted.properties.has(id)) },
+          propertyId: { in: Array.from(activePropertyIds) },
         },
         select: { id: true, unitNumber: true, propertyId: true, status: true, rentAmount: true },
       });
-      const filteredActiveUnits = activeUnitsList.filter((u) => !softDeleted.units.has(u.id));
-      const activeUnitByIdMap = new Map(filteredActiveUnits.map((u) => [u.id, u]));
+      const filteredActiveUnits = activeUnitsList.filter(
+        (u) => !softDeleted.units.has(u.id) && String(u.status) !== 'Deleted'
+      );
+      const totalUnits = filteredActiveUnits.length;
       const occupiedUnitsList = filteredActiveUnits.filter((u) => u.status === 'Occupied');
+      const occupiedUnits = occupiedUnitsList.length;
+      const vacantUnits = filteredActiveUnits.filter((u) => u.status === 'Vacant').length;
+      const occupancyRate = totalUnits > 0 ? Math.min(100, parseFloat(((occupiedUnits / totalUnits) * 100).toFixed(1))) : 0;
+      const activeUnitByIdMap = new Map(filteredActiveUnits.map((u) => [u.id, u]));
 
       // Sum rentAmount per occupied unit (using its active lease if available, else unit rentAmount)
-      const activeLeases = await prisma.lease.findMany({
+      const rawActiveLeases = await prisma.lease.findMany({
         where: {
           status: 'Active',
           property: {
@@ -102,8 +52,14 @@ export class DashboardController {
           },
           ...(companyId ? { companyId } : {}),
         },
-        select: { id: true, unitId: true, rentAmount: true },
+        select: { id: true, unitId: true, propertyId: true, tenantId: true, rentAmount: true, endDate: true },
       });
+      const activeLeases = rawActiveLeases.filter(
+        (l) =>
+          (!l.propertyId || !softDeleted.properties.has(l.propertyId)) &&
+          (!l.unitId || !softDeleted.units.has(l.unitId)) &&
+          (!l.tenantId || !softDeleted.tenants.has(l.tenantId))
+      );
       const monthlyRevenue = occupiedUnitsList.reduce((sum: number, u: any) => {
         const activeLease = activeLeases.find((l: any) => l.unitId === u.id);
         const activeRent = Number(activeLease ? (activeLease.rentAmount ?? u.rentAmount ?? 0) : (u.rentAmount ?? 0));
@@ -202,25 +158,12 @@ export class DashboardController {
 
       const openMaintenance = openWorkOrders + openServiceRequests;
 
-      const leasesExpiringSoon = await prisma.lease.count({
-        where: {
-          status: 'Active',
-          ...(companyId ? { companyId } : {}),
-          endDate: {
-            lte: new Date(Date.now() + 60 * 24 * 60 * 60 * 1000), // Next 60 days
-          },
-        },
-      });
+      const expiryCutoff = new Date(Date.now() + 60 * 24 * 60 * 60 * 1000);
+      const leasesExpiringSoon = activeLeases.filter(
+        (l) => l.endDate && new Date(l.endDate) <= expiryCutoff
+      ).length;
 
-      // Calculate monthly revenue from Units rentAmount or Rent Payments in database
-      const allUnits = await prisma.unit.findMany({
-        where: companyId ? { property: { companyId } } : {},
-      });
-      const unitsRentSum = allUnits.reduce((sum: number, u: any) => sum + (u.rentAmount || 0), 0);
-
-      const computedMonthlyRevenue = monthlyRevenue > 0 
-        ? monthlyRevenue 
-        : (unitsRentSum > 0 ? unitsRentSum : 0);
+      const computedMonthlyRevenue = monthlyRevenue > 0 ? monthlyRevenue : 0;
 
       return sendSuccess({
         res,

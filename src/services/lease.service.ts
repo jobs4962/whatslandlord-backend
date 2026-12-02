@@ -1,12 +1,24 @@
 import prisma from '../config/database';
 import { getValidUserId } from '../utils/auditHelper';
 import { AppError } from '../utils/appError';
+import { getSoftDeletedSets } from '../utils/restoreBinFilter';
 
 export class LeaseService {
   async getAllLeases(companyId?: string) {
     if (!companyId) return [];
+    const softDeleted = await getSoftDeletedSets(companyId);
+    const filterActiveLeases = (leases: any[]) =>
+      (leases || []).filter(
+        (l) =>
+          (!l.propertyId || (!softDeleted.properties.has(l.propertyId) && !softDeleted.inactiveProperties.has(l.propertyId))) &&
+          (!l.unitId || !softDeleted.units.has(l.unitId)) &&
+          (!l.tenantId || !softDeleted.tenants.has(l.tenantId)) &&
+          l.unit?.status !== 'Deleted' &&
+          l.tenant?.status !== 'Inactive'
+      );
+
     try {
-      return await prisma.lease.findMany({
+      const leases = await prisma.lease.findMany({
         where: {
           property: {
             status: { notIn: ['Inactive', 'Deleted'] },
@@ -20,6 +32,7 @@ export class LeaseService {
           unit: true,
         },
       });
+      return filterActiveLeases(leases);
     } catch (err: any) {
       if (err?.message?.includes('Field') || err?.message?.includes('Inconsistent query result')) {
         const rawLeases = await prisma.lease.findMany({
@@ -42,12 +55,13 @@ export class LeaseService {
         const tenantMap = new Map(existingTenants.map((t) => [t.id, t]));
         const propertyMap = new Map(existingProperties.map((p) => [p.id, p]));
         const unitMap = new Map(existingUnits.map((u) => [u.id, u]));
-        return rawLeases.map((l) => ({
+        const hydrated = rawLeases.map((l) => ({
           ...l,
           tenant: (l.tenantId && tenantMap.get(l.tenantId)) || null,
           property: (l.propertyId && propertyMap.get(l.propertyId)) || null,
           unit: (l.unitId && unitMap.get(l.unitId)) || null,
         }));
+        return filterActiveLeases(hydrated);
       }
       throw err;
     }
