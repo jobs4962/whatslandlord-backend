@@ -424,8 +424,11 @@ export class ReportRepository {
     page: number;
     limit: number;
   }) {
-    const { propertyIds, propertyId, page, limit } = params;
-    const activePropertyIds = propertyId ? [propertyId] : propertyIds;
+    const { companyId, propertyIds, propertyId, page, limit } = params;
+    const softDeleted = await getSoftDeletedSets(companyId);
+    const activePropertyIds = (propertyId ? [propertyId] : propertyIds).filter(
+      (id) => !softDeleted.properties.has(id) && !softDeleted.inactiveProperties.has(id)
+    );
 
     if (activePropertyIds.length === 0) {
       return { properties: [], totalRecords: 0, summary: { portfolioTotalUnits: 0, portfolioOccupiedUnits: 0, portfolioVacantUnits: 0, portfolioMaintenanceUnits: 0, overallOccupancyPercentage: 0, totalProperties: 0 } };
@@ -438,12 +441,13 @@ export class ReportRepository {
 
     const skip = (page - 1) * limit;
 
-    const [properties, totalRecords, allUnits] = await Promise.all([
+    const [rawProperties, totalRecords, rawAllUnits] = await Promise.all([
       prisma.property.findMany({
         where: whereClause,
         include: {
           units: {
             select: {
+              id: true,
               status: true,
             },
           },
@@ -470,6 +474,15 @@ export class ReportRepository {
         },
       }),
     ]);
+
+    const properties = rawProperties.map((p: any) => ({
+      ...p,
+      units: (p.units || []).filter((u: any) => !softDeleted.units.has(u.id) && String(u.status) !== 'Deleted'),
+    }));
+
+    const allUnits = rawAllUnits.filter(
+      (u) => !softDeleted.units.has(u.id) && !softDeleted.properties.has(u.propertyId) && String(u.status) !== 'Deleted'
+    );
 
     let portfolioTotalUnits = allUnits.length;
     let portfolioOccupiedUnits = 0;
