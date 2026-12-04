@@ -815,11 +815,23 @@ export class RestoreBinController {
         const propertyId = entityData.propertyId || entityData.property?.id || '';
 
         const binConflicts = (await prisma.$queryRawUnsafe(
-          `SELECT entityType, entityId FROM restore_bin WHERE entityId IN (?, ?)`,
+          `SELECT entityType, entityId, data FROM restore_bin WHERE entityId IN (?, ?)`,
           tenantId || '__none__',
           propertyId || '__none__'
         ).catch(() => [])) as any[];
         if (Array.isArray(binConflicts) && binConflicts.length > 0) {
+          const hasInactiveTenant = binConflicts.some((b: any) => {
+            if (String(b.entityType || '').toLowerCase() !== 'tenant') return false;
+            try {
+              const p = typeof b.data === 'string' ? JSON.parse(b.data) : b.data;
+              return p?.archivedReason === 'inactive';
+            } catch {
+              return false;
+            }
+          });
+          if (hasInactiveTenant) {
+            throw new Error('This resident is currently Inactive. Please reactivate the resident from Inactive Tenants first.');
+          }
           const types = Array.from(new Set(binConflicts.map((b: any) => b.entityType))).join(', ');
           throw new Error(`Cannot restore invoice while its linked ${types} is still in Restore Bin. Please restore that first.`);
         }
@@ -917,7 +929,7 @@ export class RestoreBinController {
           propertyId ? prisma.property.findUnique({ where: { id: propertyId } }).catch(() => null) : Promise.resolve(null),
           unitId ? prisma.unit.findUnique({ where: { id: unitId } }).catch(() => null) : Promise.resolve(null),
           prisma.$queryRawUnsafe(
-            `SELECT entityType, entityId FROM restore_bin WHERE entityId IN (?, ?, ?)`,
+            `SELECT entityType, entityId, data FROM restore_bin WHERE entityId IN (?, ?, ?)`,
             tenantId || '__none__',
             propertyId || '__none__',
             unitId || '__none__'
@@ -925,6 +937,18 @@ export class RestoreBinController {
         ]);
 
         if (Array.isArray(binConflicts) && binConflicts.length > 0) {
+          const hasInactiveTenant = binConflicts.some((b: any) => {
+            if (String(b.entityType || '').toLowerCase() !== 'tenant') return false;
+            try {
+              const p = typeof b.data === 'string' ? JSON.parse(b.data) : b.data;
+              return p?.archivedReason === 'inactive';
+            } catch {
+              return false;
+            }
+          });
+          if (hasInactiveTenant) {
+            throw new Error('This resident is currently Inactive. Please reactivate the resident from Inactive Tenants first.');
+          }
           const types = Array.from(new Set(binConflicts.map((b: any) => b.entityType))).join(', ');
           throw new Error(`Cannot restore payment while its linked ${types} is still in Restore Bin. Please restore that first.`);
         }
