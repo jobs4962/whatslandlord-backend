@@ -242,6 +242,16 @@ export class RestoreBinController {
         } else if (snapshot?.id || snapshot?.amount !== undefined) {
           invoices = [snapshot];
         }
+      } else if (entityType === 'payment' || entityType === 'rentpayment') {
+        const pay = await prisma.rentPayment.findUnique({
+          where: { id: entityId },
+          include: { tenant: { select: { firstName: true, lastName: true } }, unit: { select: { unitNumber: true } }, property: { select: { name: true } } },
+        }).catch(() => null);
+        if (pay) {
+          payments = [pay];
+        } else if (snapshot?.id || snapshot?.amount !== undefined) {
+          payments = [snapshot];
+        }
       } else if (entityType === 'workorder' || entityType === 'servicerequest') {
         if (entityType === 'servicerequest') {
           const sr = await prisma.serviceRequest.findUnique({ where: { id: entityId } }).catch(() => null);
@@ -825,6 +835,138 @@ export class RestoreBinController {
             console.error('Failed to recreate restored vendor in DB:', err);
           });
         }
+      } else if (entityType === 'Payment' || entityType === 'RentPayment') {
+        const targetCompanyId = item.companyId || companyId || entityData.companyId || null;
+        const payAmount = Math.max(0, Number(entityData.amount || 0));
+        const tenantId = entityData.tenantId || entityData.tenant?.id || null;
+        const propertyId = entityData.propertyId || entityData.property?.id || null;
+        const unitId = entityData.unitId || entityData.unit?.id || null;
+        let leaseId = entityData.leaseId || entityData.lease?.id || null;
+
+        // Verify required parent records exist and are not themselves in restore_bin
+        const [tenantRec, propRec, unitRec, binConflicts] = await Promise.all([
+          tenantId ? prisma.tenant.findUnique({ where: { id: tenantId } }).catch(() => null) : Promise.resolve(null),
+          propertyId ? prisma.property.findUnique({ where: { id: propertyId } }).catch(() => null) : Promise.resolve(null),
+          unitId ? prisma.unit.findUnique({ where: { id: unitId } }).catch(() => null) : Promise.resolve(null),
+          prisma.$queryRawUnsafe(
+            `SELECT entityType, entityId FROM restore_bin WHERE entityId IN (?, ?, ?)`,
+            tenantId || '__none__',
+            propertyId || '__none__',
+            unitId || '__none__'
+          ).catch(() => []) as Promise<any[]>,
+        ]);
+
+        if (Array.isArray(binConflicts) && binConflicts.length > 0) {
+          const types = Array.from(new Set(binConflicts.map((b: any) => b.entityType))).join(', ');
+          throw new Error(`Cannot restore payment while its linked ${types} is still in Restore Bin. Please restore that first.`);
+        }
+        if (!tenantRec || !propRec || !unitRec) {
+          throw new Error('Cannot restore payment because its linked Property, Unit, or Resident no longer exists.');
+        }
+
+        if (!leaseId) {
+          const fallbackLease = await prisma.lease.findFirst({
+            where: {
+              tenantId: tenantRec.id,
+              unitId: unitRec.id,
+              ...(targetCompanyId ? { companyId: targetCompanyId } : {}),
+            },
+            orderBy: { startDate: 'desc' },
+          }).catch(() => null);
+          leaseId = fallbackLease?.id || null;
+        }
+        if (!leaseId) {
+          throw new Error('Cannot restore payment because no lease record is linked to this unit/resident.');
+        }
+
+        const dueDateObj = entityData.dueDate && !isNaN(new Date(entityData.dueDate).getTime())
+          ? new Date(entityData.dueDate)
+          : (entityData.paidDate && !isNaN(new Date(entityData.paidDate).getTime()) ? new Date(entityData.paidDate) : new Date());
+        const paidDateObj = entityData.paidDate && !isNaN(new Date(entityData.paidDate).getTime())
+          ? new Date(entityData.paidDate)
+          : dueDateObj;
+
+        await prisma.$transaction(async (tx: any) => {
+          const existingPay = await tx.rentPayment.findUnique({ where: { id: entityId } }).catch(() => null);
+          if (!existingPay) {
+            await tx.rentPayment.create({
+              data: {
+                id: entityId,
+                tenantId: tenantRec.id,
+                propertyId: propRec.id,
+                unitId: unitRec.id,
+                leaseId,
+                amount: payAmount,
+                dueDate: dueDateObj,
+                paidDate: paidDateObj,
+                status: entityData.status || 'Paid',
+                paymentMethod: entityData.paymentMethod || 'Offline',
+                referenceNumber: entityData.referenceNumber || entityData.receiptNumber || `RCP-RESTORED-${entityId.slice(0, 6).toUpperCase()}`,
+                createdBy: entityData.createdBy || 'Manager',
+                companyId: targetCompanyId,
+              },
+            });
+          }
+
+          // Re-apply payment amount onto matching invoice (same billing month prioritized)
+          const payMonth = dueDateObj.toISOString().slice(0, 7);
+          const rawInvoices = await tx.invoice.findMany({
+            where: { tenantId: tenantRec.id, ...(targetCompanyId ? { companyId: targetCompanyId } : {}) },
+            orderBy: { dueDate: 'desc' },
+          });
+          const orderedInvoices = [
+            ...rawInvoices.filter((inv: any) => String(inv.dueDate || '').slice(0, 7) === payMonth),
+            ...rawInvoices.filter((inv: any) => String(inv.dueDate || '').slice(0, 7) !== payMonth),
+          ];
+
+          let remainingToApply = payAmount;
+          for (const inv of orderedInvoices) {
+            if (remainingToApply <= 0) break;
+            const invAmt = Math.max(0, Number(inv.amount || 0));
+            const curPaid = Math.max(0, Number(inv.paidAmount || 0));
+            const curBal = Math.max(0, Number(inv.balance ?? Math.max(0, invAmt - curPaid)));
+            if (curBal <= 0) continue;
+
+            const applyAmt = Math.min(remainingToApply, curBal);
+            const newPaid = Math.min(invAmt, Math.round((curPaid + applyAmt) * 100) / 100);
+            const newBal = Math.max(0, Math.round((invAmt - newPaid) * 100) / 100);
+            const newStatus = newBal <= 0 ? 'Paid' : 'Partially Paid';
+
+            await tx.invoice.update({
+              where: { id: inv.id },
+              data: {
+                paidAmount: newPaid,
+                balance: newBal,
+                status: newStatus,
+              },
+            });
+            remainingToApply = Math.max(0, Math.round((remainingToApply - applyAmt) * 100) / 100);
+          }
+
+          // Symmetrically re-increment CoA balances
+          const checkingAccount = await tx.coAAccount.findFirst({
+            where: targetCompanyId
+              ? { companyId: targetCompanyId, OR: [{ accountCode: '1010' }, { type: 'Asset' }] }
+              : { OR: [{ accountCode: '1010' }, { type: 'Asset' }] },
+          });
+          if (checkingAccount) {
+            await tx.coAAccount.update({
+              where: { id: checkingAccount.id },
+              data: { balance: { increment: payAmount } },
+            });
+          }
+          const incomeAccount = await tx.coAAccount.findFirst({
+            where: targetCompanyId
+              ? { companyId: targetCompanyId, OR: [{ accountCode: '4010' }, { type: 'Revenue' }] }
+              : { OR: [{ accountCode: '4010' }, { type: 'Revenue' }] },
+          });
+          if (incomeAccount) {
+            await tx.coAAccount.update({
+              where: { id: incomeAccount.id },
+              data: { balance: { increment: payAmount } },
+            });
+          }
+        }, { maxWait: 10000, timeout: 30000 });
       }
 
       // Remove from restore_bin

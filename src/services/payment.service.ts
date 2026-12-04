@@ -849,14 +849,17 @@ export class PaymentService {
           ]
         : rawTenantInvoices;
 
-      let amountToRevert = payment.amount;
+      let amountToRevert = Math.max(0, Number(payment.amount || 0));
       for (const invoice of tenantInvoices) {
         if (amountToRevert <= 0) break;
-        if (invoice.paidAmount > 0) {
-          const revertFromInvoice = Math.min(amountToRevert, invoice.paidAmount);
-          const newPaidAmount = invoice.paidAmount - revertFromInvoice;
-          const newBalance = invoice.balance + revertFromInvoice;
-          const newStatus = newPaidAmount === 0 ? 'Overdue' : 'Partially Paid';
+        const currentPaid = Math.max(0, Number(invoice.paidAmount || 0));
+        const invAmount = Math.max(0, Number(invoice.amount || 0));
+        const currentBal = Math.max(0, Number(invoice.balance ?? Math.max(0, invAmount - currentPaid)));
+        if (currentPaid > 0) {
+          const revertFromInvoice = Math.min(amountToRevert, currentPaid);
+          const newPaidAmount = Math.max(0, Math.round((currentPaid - revertFromInvoice) * 100) / 100);
+          const newBalance = Math.min(invAmount, Math.max(0, Math.round((currentBal + revertFromInvoice) * 100) / 100));
+          const newStatus = newPaidAmount <= 0 ? 'Overdue' : 'Partially Paid';
 
           await tx.invoice.update({
             where: { id: invoice.id },
@@ -866,7 +869,7 @@ export class PaymentService {
               status: newStatus,
             },
           });
-          amountToRevert -= revertFromInvoice;
+          amountToRevert = Math.max(0, Math.round((amountToRevert - revertFromInvoice) * 100) / 100);
         }
       }
 
@@ -876,9 +879,10 @@ export class PaymentService {
           : { OR: [{ accountCode: '1010' }, { type: 'Asset' }] },
       });
       if (checkingAccount) {
+        const nextAssetBal = Math.max(0, Math.round((Number(checkingAccount.balance || 0) - Number(payment.amount || 0)) * 100) / 100);
         await tx.coAAccount.update({
           where: { id: checkingAccount.id },
-          data: { balance: { decrement: payment.amount } },
+          data: { balance: nextAssetBal },
         });
       }
 
@@ -888,9 +892,10 @@ export class PaymentService {
           : { OR: [{ accountCode: '4010' }, { type: 'Revenue' }] },
       });
       if (incomeAccount) {
+        const nextRevBal = Math.max(0, Math.round((Number(incomeAccount.balance || 0) - Number(payment.amount || 0)) * 100) / 100);
         await tx.coAAccount.update({
           where: { id: incomeAccount.id },
-          data: { balance: { decrement: payment.amount } },
+          data: { balance: nextRevBal },
         });
       }
 
