@@ -237,10 +237,24 @@ export class RestoreBinController {
         }
       } else if (entityType === 'invoice') {
         const inv = await prisma.invoice.findUnique({ where: { id: entityId } }).catch(() => null);
-        if (inv) {
-          invoices = [inv];
-        } else if (snapshot?.id || snapshot?.amount !== undefined) {
-          invoices = [snapshot];
+        const targetInv = inv || ((snapshot?.id || snapshot?.amount !== undefined) ? snapshot : null);
+        if (targetInv) {
+          invoices = [targetInv];
+          const tId = targetInv.tenantId;
+          const dueMonth = targetInv.dueDate ? String(targetInv.dueDate).slice(0, 7) : '';
+          if (tId) {
+            const tenantPays = await prisma.rentPayment.findMany({
+              where: { tenantId: tId, ...(companyId ? { companyId } : {}) },
+              include: { tenant: { select: { firstName: true, lastName: true } } },
+              orderBy: { paidDate: 'desc' },
+            }).catch(() => []);
+            payments = dueMonth
+              ? tenantPays.filter((p: any) => {
+                  const pMonth = p.dueDate ? new Date(p.dueDate).toISOString().slice(0, 7) : (p.paidDate ? new Date(p.paidDate).toISOString().slice(0, 7) : '');
+                  return pMonth === dueMonth;
+                })
+              : tenantPays;
+          }
         }
       } else if (entityType === 'payment' || entityType === 'rentpayment') {
         const pay = await prisma.rentPayment.findUnique({
@@ -274,7 +288,9 @@ export class RestoreBinController {
         }, 0).toFixed(2)
       );
       const clearedPayments = payments.filter((p: any) => ['Paid', 'PartiallyPaid', 'Partially Paid', 'Completed'].includes(String(p.status || '')));
-      const totalPaid = Number(clearedPayments.reduce((s: number, p: any) => s + Number(p.amount || 0), 0).toFixed(2));
+      const paymentsPaidSum = Number(clearedPayments.reduce((s: number, p: any) => s + Number(p.amount || 0), 0).toFixed(2));
+      const invoicesPaidSum = Number(activeInvoices.reduce((s: number, i: any) => s + Math.max(0, Number(i.paidAmount || 0)), 0).toFixed(2));
+      const totalPaid = paymentsPaidSum > 0 ? paymentsPaidSum : invoicesPaidSum;
 
       return sendSuccess({
         res,
