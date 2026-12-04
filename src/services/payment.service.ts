@@ -5,6 +5,7 @@ import { decrypt } from '../utils/crypto';
 import { whatsappService } from './whatsapp.service';
 import * as crypto from 'crypto';
 import { getNewYorkDateStr } from './billingAutomation.service';
+import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter';
 
 
 export class PaymentService {
@@ -294,8 +295,22 @@ export class PaymentService {
       },
     };
 
+    const softDeleted = await getSoftDeletedSets(companyId);
+    const filterActivePayments = (payments: any[]) =>
+      (payments || []).filter((p) => {
+        if (p.propertyId && (softDeleted.properties.has(p.propertyId) || softDeleted.inactiveProperties.has(p.propertyId))) return false;
+        if (p.unitId && softDeleted.units.has(p.unitId)) return false;
+        if (p.tenantId && softDeleted.tenants.has(p.tenantId)) return false;
+        const uNum = p.unit?.unitNumber || p.unitNumber;
+        if (isDeletedUnitRecord(softDeleted, p.propertyId, uNum)) return false;
+        if (p.property?.status === 'Deleted' || p.property?.status === 'Inactive') return false;
+        if (String(p.unit?.status || '') === 'Deleted') return false;
+        if (p.tenant?.status === 'Inactive') return false;
+        return true;
+      });
+
     try {
-      return await prisma.rentPayment.findMany({
+      const payments = await prisma.rentPayment.findMany({
         where: cleanWhereClause,
         include: {
           tenant: true,
@@ -307,6 +322,7 @@ export class PaymentService {
           paidDate: 'desc',
         },
       });
+      return filterActivePayments(payments);
     } catch (err: any) {
       if (err?.message?.includes('Field') || err?.message?.includes('Inconsistent query result')) {
         const rawPayments = await prisma.rentPayment.findMany({
@@ -333,13 +349,14 @@ export class PaymentService {
         const unitMap = new Map(units.map((u) => [u.id, u]));
         const leaseMap = new Map(leases.map((l) => [l.id, l]));
 
-        return rawPayments.map((p) => ({
+        const hydrated = rawPayments.map((p) => ({
           ...p,
           tenant: (p.tenantId && tenantMap.get(p.tenantId)) || null,
           property: (p.propertyId && propMap.get(p.propertyId)) || null,
           unit: (p.unitId && unitMap.get(p.unitId)) || null,
           lease: (p.leaseId && leaseMap.get(p.leaseId)) || null,
         }));
+        return filterActivePayments(hydrated);
       }
       throw err;
     }
