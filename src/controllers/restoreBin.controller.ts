@@ -784,26 +784,67 @@ export class RestoreBinController {
           });
         }
       } else if (entityType === 'Invoice') {
+        const tenantId = entityData.tenantId || entityData.tenant?.id || null;
+        const propertyId = entityData.propertyId || entityData.property?.id || '';
+
+        const binConflicts = (await prisma.$queryRawUnsafe(
+          `SELECT entityType, entityId FROM restore_bin WHERE entityId IN (?, ?)`,
+          tenantId || '__none__',
+          propertyId || '__none__'
+        ).catch(() => [])) as any[];
+        if (Array.isArray(binConflicts) && binConflicts.length > 0) {
+          const types = Array.from(new Set(binConflicts.map((b: any) => b.entityType))).join(', ');
+          throw new Error(`Cannot restore invoice while its linked ${types} is still in Restore Bin. Please restore that first.`);
+        }
+
+        if (tenantId) {
+          const tenantRec = await prisma.tenant.findUnique({ where: { id: tenantId } }).catch(() => null);
+          if (!tenantRec) {
+            throw new Error('Cannot restore invoice because its linked Resident no longer exists.');
+          }
+        }
+        if (propertyId) {
+          const propRec = await prisma.property.findUnique({ where: { id: propertyId } }).catch(() => null);
+          if (!propRec) {
+            throw new Error('Cannot restore invoice because its linked Property no longer exists.');
+          }
+        }
+
+        const invAmount = Math.max(0, Number(entityData.amount) || 0);
+        const invPaid = Math.max(0, Math.min(invAmount, Number(entityData.paidAmount) || 0));
+        const invBalance =
+          entityData.balance !== undefined && entityData.balance !== null && entityData.balance !== ''
+            ? Math.max(0, Number(entityData.balance))
+            : Math.max(0, Math.round((invAmount - invPaid) * 100) / 100);
+        const restoredStatus =
+          entityData.status ||
+          (invBalance <= 0 && invAmount > 0 ? 'Paid' : invPaid > 0 ? 'Partially Paid' : 'Overdue');
+
         const existing = await prisma.invoice.findUnique({ where: { id: entityId } }).catch(() => null);
         if (existing) {
           await prisma.invoice.update({
             where: { id: entityId },
-            data: { status: 'Draft' as any },
+            data: {
+              amount: invAmount,
+              paidAmount: invPaid,
+              balance: invBalance,
+              status: restoredStatus as any,
+            },
           }).catch(() => {});
         } else {
           await (prisma.invoice.create as any)({
             data: {
               id: entityId,
-              tenantId: entityData.tenantId || null,
+              tenantId,
               tenantName: entityData.tenantName || 'Tenant',
-              propertyId: entityData.propertyId || '',
+              propertyId,
               propertyName: entityData.propertyName || 'Property',
               unitNumber: entityData.unitNumber || '',
               dueDate: entityData.dueDate ? String(entityData.dueDate) : new Date().toISOString().split('T')[0],
-              amount: Number(entityData.amount) || 0,
-              paidAmount: Number(entityData.paidAmount) || 0,
-              balance: Number(entityData.balance) || Number(entityData.amount) || 0,
-              status: entityData.status || 'Draft',
+              amount: invAmount,
+              paidAmount: invPaid,
+              balance: invBalance,
+              status: restoredStatus,
               lineItems: typeof entityData.lineItems === 'string' ? entityData.lineItems : JSON.stringify(entityData.lineItems || []),
               notes: entityData.notes || null,
               companyId: item.companyId || companyId || null,
