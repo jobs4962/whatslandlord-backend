@@ -261,10 +261,21 @@ export class RestoreBinController {
           where: { id: entityId },
           include: { tenant: { select: { firstName: true, lastName: true } }, unit: { select: { unitNumber: true } }, property: { select: { name: true } } },
         }).catch(() => null);
-        if (pay) {
-          payments = [pay];
-        } else if (snapshot?.id || snapshot?.amount !== undefined) {
-          payments = [snapshot];
+        const targetPay = pay || ((snapshot?.id || snapshot?.amount !== undefined) ? snapshot : null);
+        if (targetPay) {
+          payments = [targetPay];
+          const tId = targetPay.tenantId;
+          const pDate = targetPay.dueDate || targetPay.paidDate;
+          const payMonth = pDate && !isNaN(new Date(pDate).getTime()) ? new Date(pDate).toISOString().slice(0, 7) : '';
+          if (tId) {
+            const tenantInvs = await prisma.invoice.findMany({
+              where: { tenantId: tId, ...(companyId ? { companyId } : {}) },
+              orderBy: { dueDate: 'desc' },
+            }).catch(() => []);
+            invoices = payMonth
+              ? tenantInvs.filter((inv: any) => String(inv.dueDate || '').slice(0, 7) === payMonth)
+              : tenantInvs;
+          }
         }
       } else if (entityType === 'workorder' || entityType === 'servicerequest') {
         if (entityType === 'servicerequest') {
