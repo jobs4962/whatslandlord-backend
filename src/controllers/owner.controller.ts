@@ -6,6 +6,7 @@ import bcrypt from 'bcrypt';
 import { getManagerCompanyId } from '../utils/companyHelper.js';
 import { AppError } from '../utils/appError.js';
 import { ensureRole } from '../utils/roleHelper.js';
+import { getSoftDeletedSets } from '../utils/restoreBinFilter.js';
 
 export class OwnerController {
   async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -14,12 +15,14 @@ export class OwnerController {
       if (!companyId && req.user?.roleName !== 'SuperAdmin' && (req.user as any)?.role !== 'SuperAdmin') {
         return sendSuccess({ res, data: [] });
       }
-      const owners = await prisma.owner.findMany({
+      const softDeleted = await getSoftDeletedSets(companyId);
+      const rawOwners = await prisma.owner.findMany({
         where: companyId ? { companyId } : {},
         include: {
           properties: true,
         },
       });
+      const owners = rawOwners.filter((o: any) => !softDeleted.owners.has(o.id));
       return sendSuccess({ res, data: owners });
     } catch (error) {
       next(error);
@@ -175,12 +178,79 @@ export class OwnerController {
     try {
       const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
       const companyId = req.user?.companyId;
+      const permanent = req.query.permanent === 'true' || req.body?.permanent === true;
 
       const ownerExists = await prisma.owner.findFirst({
         where: companyId ? { id, companyId } : { id },
       });
       if (!ownerExists) {
         return res.status(404).json({ success: false, error: 'Owner not found' });
+      }
+
+      if (!permanent) {
+        // Pure Soft-Delete: Keep DB records intact, mark owned properties Deleted and free assigned tenants
+        await prisma.$transaction(async (tx) => {
+          const ownedProps = await tx.property.findMany({
+            where: { ownerId: id },
+            include: {
+              units: {
+                include: {
+                  tenants: { select: { id: true, status: true } },
+                },
+              },
+            },
+          });
+
+          const propIds = ownedProps.map((p) => p.id);
+          const unitTenantMap: Array<{ unitId: string; propertyId: string; unitNumber: string; tenantId: string | null }> = [];
+          const unitIds: string[] = [];
+
+          for (const p of ownedProps) {
+            for (const u of p.units || []) {
+              unitIds.push(u.id);
+              const activeT = (u.tenants || []).find((t) => t.status !== 'Inactive') || u.tenants?.[0] || null;
+              unitTenantMap.push({
+                unitId: u.id,
+                propertyId: p.id,
+                unitNumber: u.unitNumber,
+                tenantId: activeT?.id || null,
+              });
+            }
+          }
+
+          if (propIds.length > 0) {
+            await tx.property.updateMany({
+              where: { id: { in: propIds } },
+              data: { status: 'Deleted' as any },
+            });
+          }
+
+          if (unitIds.length > 0) {
+            await tx.tenant.updateMany({
+              where: { unitId: { in: unitIds } },
+              data: { unitId: null },
+            });
+          }
+
+          // Enrich restore_bin snapshot with unit-tenant map so restore/conflict check has exact history
+          const binRows = (await tx.$queryRawUnsafe(
+            `SELECT id, data FROM restore_bin WHERE entityType = 'Owner' AND entityId = ? ORDER BY deletedAt DESC LIMIT 1`,
+            id
+          ).catch(() => [])) as any[];
+          if (Array.isArray(binRows) && binRows[0]?.id) {
+            let parsedData: any = {};
+            try { parsedData = JSON.parse(binRows[0].data || '{}'); } catch {}
+            parsedData.properties = propIds;
+            parsedData.ownerUnitTenants = unitTenantMap;
+            await tx.$executeRawUnsafe(
+              `UPDATE restore_bin SET data = ? WHERE id = ?`,
+              JSON.stringify(parsedData),
+              binRows[0].id
+            ).catch(() => {});
+          }
+        }, { maxWait: 10000, timeout: 30000 });
+
+        return sendSuccess({ res, message: 'Owner soft-deleted successfully' });
       }
 
       await prisma.$transaction(

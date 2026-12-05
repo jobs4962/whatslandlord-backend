@@ -59,7 +59,7 @@ export class TenantController {
           const isUnitDeleted = t.unitId && softDeleted.units.has(t.unitId);
           const filteredInvoices = (t.invoices || []).filter((inv: any) => {
             if (softDeleted.invoices.has(inv.id)) return false;
-            if (inv.propertyId && softDeleted.properties.has(inv.propertyId)) return false;
+            if (inv.propertyId && (softDeleted.properties.has(inv.propertyId) || softDeleted.inactiveProperties.has(inv.propertyId))) return false;
             if (isDeletedUnitRecord(softDeleted, inv.propertyId, inv.unitNumber)) return false;
             return true;
           });

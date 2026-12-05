@@ -574,6 +574,61 @@ export class RestoreBinController {
           };
         }
       }
+    } else if (entityType === 'Owner') {
+      const snapshotPropIds = Array.isArray(entityData?.properties)
+        ? entityData.properties.map((p: any) => (typeof p === 'string' ? p : p?.id)).filter(Boolean)
+        : [];
+      const ownerProps = await prisma.property.findMany({
+        where: {
+          OR: [
+            { ownerId: entityId },
+            ...(snapshotPropIds.length > 0 ? [{ id: { in: snapshotPropIds } }] : []),
+          ],
+        },
+        include: {
+          units: {
+            include: {
+              leases: { orderBy: { startDate: 'desc' }, take: 1 },
+            },
+          },
+        },
+      }).catch(() => []);
+
+      const ownerUnitIds = new Set<string>();
+      const unitTenantPairs: Array<{ unitId: string; unitNumber: string; tenantId: string }> = [];
+      const savedMap: Array<{ unitId: string; unitNumber: string; tenantId: string | null }> = Array.isArray(entityData?.ownerUnitTenants)
+        ? entityData.ownerUnitTenants
+        : [];
+
+      for (const p of ownerProps) {
+        for (const u of p.units || []) {
+          ownerUnitIds.add(u.id);
+          const fromSnapshot = savedMap.find((m) => m.unitId === u.id)?.tenantId;
+          const prevTId = fromSnapshot || u.leases?.[0]?.tenantId || null;
+          if (prevTId) {
+            unitTenantPairs.push({ unitId: u.id, unitNumber: u.unitNumber, tenantId: prevTId });
+          }
+        }
+      }
+
+      if (unitTenantPairs.length > 0) {
+        const tenantIds = Array.from(new Set(unitTenantPairs.map((x) => x.tenantId)));
+        const tenantsNow = await prisma.tenant.findMany({
+          where: { id: { in: tenantIds } },
+          select: { id: true, firstName: true, lastName: true, unitId: true },
+        }).catch(() => []);
+
+        for (const pair of unitTenantPairs) {
+          const tNow = tenantsNow.find((t) => t.id === pair.tenantId);
+          if (tNow && tNow.unitId && !ownerUnitIds.has(tNow.unitId)) {
+            const tName = `${tNow.firstName || ''} ${tNow.lastName || ''}`.trim() || 'Previous tenant';
+            return {
+              hasConflict: true,
+              warningMessage: `Previous tenant "${tName}" from Unit ${pair.unitNumber} is now assigned to another unit. Restoring this owner will set conflicted units to fresh Vacant and permanently delete their old billing/leases so there is no data conflict.`,
+            };
+          }
+        }
+      }
     }
 
     return { hasConflict: false, warningMessage: null };
@@ -779,6 +834,9 @@ export class RestoreBinController {
           });
         }
       } else if (entityType === 'Owner') {
+        const conflictCheck = await this.evaluateRestoreConflict(item, entityData);
+        const purgeConflicts = Boolean(req.body?.purgeConflicts) || conflictCheck.hasConflict;
+
         const existing = await prisma.owner.findUnique({ where: { id: entityId } }).catch(() => null);
         if (!existing) {
           const resolvedName = entityData.name || `${entityData.firstName || ''} ${entityData.lastName || ''}`.trim() || item.title || 'Restored Owner';
@@ -800,14 +858,65 @@ export class RestoreBinController {
         const snapshotPropIds = Array.isArray(entityData.properties)
           ? entityData.properties.map((p: any) => (typeof p === 'string' ? p : p?.id)).filter(Boolean)
           : [];
-        if (snapshotPropIds.length > 0) {
-          await prisma.property.updateMany({
-            where: {
-              id: { in: snapshotPropIds },
-              ...(companyId ? { companyId } : {}),
+
+        const ownerProps = await prisma.property.findMany({
+          where: {
+            OR: [
+              { ownerId: entityId },
+              ...(snapshotPropIds.length > 0 ? [{ id: { in: snapshotPropIds } }] : []),
+            ],
+            ...(companyId ? { companyId } : {}),
+          },
+          include: {
+            units: {
+              include: {
+                leases: { orderBy: { startDate: 'desc' }, take: 1 },
+              },
             },
-            data: { ownerId: entityId },
+          },
+        }).catch(() => []);
+
+        const allPropIds = ownerProps.map((p) => p.id);
+        if (allPropIds.length > 0) {
+          await prisma.property.updateMany({
+            where: { id: { in: allPropIds } },
+            data: { ownerId: entityId, status: 'Active' as any },
           }).catch(() => {});
+        }
+
+        const savedMap: Array<{ unitId: string; unitNumber: string; tenantId: string | null }> = Array.isArray(entityData?.ownerUnitTenants)
+          ? entityData.ownerUnitTenants
+          : [];
+        const ownerUnitIds = new Set(ownerProps.flatMap((p) => (p.units || []).map((u) => u.id)));
+
+        for (const p of ownerProps) {
+          for (const u of p.units || []) {
+            const prevTenantId = savedMap.find((m) => m.unitId === u.id)?.tenantId || u.leases?.[0]?.tenantId || null;
+            if (!prevTenantId) continue;
+
+            const prevTenant = await prisma.tenant.findUnique({
+              where: { id: prevTenantId },
+              select: { id: true, unitId: true, status: true },
+            }).catch(() => null);
+
+            const movedElsewhere = Boolean(prevTenant && prevTenant.unitId && !ownerUnitIds.has(prevTenant.unitId));
+            if (purgeConflicts && movedElsewhere) {
+              const bareUnit = String(u.unitNumber || '').replace(/^unit\s+/i, '').trim();
+              const unitVariants = Array.from(new Set([u.unitNumber, bareUnit, bareUnit ? `Unit ${bareUnit}` : ''].filter(Boolean)));
+              await prisma.$transaction(async (tx) => {
+                if (unitVariants.length > 0) {
+                  await tx.invoice.deleteMany({ where: { propertyId: p.id, unitNumber: { in: unitVariants } } });
+                  await tx.serviceRequest.deleteMany({ where: { propertyId: p.id, unitNumber: { in: unitVariants } } });
+                }
+                await tx.rentPayment.deleteMany({ where: { unitId: u.id } });
+                await tx.lease.deleteMany({ where: { unitId: u.id } });
+                await tx.unit.update({ where: { id: u.id }, data: { status: 'Vacant' as any } });
+              }).catch(() => {});
+            } else if (prevTenant && !prevTenant.unitId && prevTenant.status !== 'Inactive') {
+              await prisma.tenant.update({ where: { id: prevTenant.id }, data: { unitId: u.id } }).catch(() => {});
+              await prisma.unit.update({ where: { id: u.id }, data: { status: 'Occupied' as any } }).catch(() => {});
+            }
+          }
         }
       } else if (entityType === 'ServiceRequest') {
         const existing = await prisma.serviceRequest.findUnique({ where: { id: entityId } }).catch(() => null);
@@ -1177,6 +1286,19 @@ export class RestoreBinController {
         } else if (entityType === 'Vendor') {
           await prisma.vendor.delete({ where: { id: entityId } }).catch(() => {});
         } else if (entityType === 'Owner') {
+          const ownedProps = await prisma.property.findMany({ where: { ownerId: entityId }, select: { id: true } }).catch(() => []);
+          const ownedPropIds = ownedProps.map((p) => p.id);
+          await prisma.ownerDistribution.deleteMany({ where: { ownerId: entityId } }).catch(() => {});
+          await prisma.ownerDocument.deleteMany({ where: { ownerId: entityId } }).catch(() => {});
+          if (ownedPropIds.length > 0) {
+            await prisma.invoice.deleteMany({ where: { propertyId: { in: ownedPropIds } } }).catch(() => {});
+            await prisma.rentPayment.deleteMany({ where: { propertyId: { in: ownedPropIds } } }).catch(() => {});
+            await prisma.lease.deleteMany({ where: { propertyId: { in: ownedPropIds } } }).catch(() => {});
+            await prisma.workOrder.deleteMany({ where: { propertyId: { in: ownedPropIds } } }).catch(() => {});
+            await prisma.unit.deleteMany({ where: { propertyId: { in: ownedPropIds } } }).catch(() => {});
+            await prisma.building.deleteMany({ where: { propertyId: { in: ownedPropIds } } }).catch(() => {});
+            await prisma.property.deleteMany({ where: { id: { in: ownedPropIds } } }).catch(() => {});
+          }
           await prisma.owner.delete({ where: { id: entityId } }).catch(() => {});
         }
       } catch (err) {
