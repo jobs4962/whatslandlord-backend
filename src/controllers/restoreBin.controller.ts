@@ -277,6 +277,41 @@ export class RestoreBinController {
               : tenantInvs;
           }
         }
+      } else if (entityType === 'owner') {
+        const snapshotPropIds = Array.isArray(snapshot?.properties)
+          ? snapshot.properties.map((p: any) => (typeof p === 'string' ? p : p?.id)).filter(Boolean)
+          : [];
+        const dbProps = await prisma.property.findMany({
+          where: {
+            OR: [
+              { ownerId: entityId },
+              ...(snapshotPropIds.length > 0 ? [{ id: { in: snapshotPropIds } }] : []),
+            ],
+            ...(companyId ? { companyId } : {}),
+          },
+          select: { id: true },
+        }).catch(() => []);
+        const ownerPropIds = Array.from(new Set([...snapshotPropIds, ...dbProps.map((p) => p.id)]));
+        if (ownerPropIds.length > 0) {
+          const [invRes, payRes, srRes] = await Promise.all([
+            prisma.invoice.findMany({
+              where: { propertyId: { in: ownerPropIds }, ...(companyId ? { companyId } : {}) },
+              orderBy: { dueDate: 'desc' },
+            }).catch(() => []),
+            prisma.rentPayment.findMany({
+              where: { propertyId: { in: ownerPropIds }, ...(companyId ? { companyId } : {}) },
+              include: { tenant: { select: { firstName: true, lastName: true } } },
+              orderBy: { paidDate: 'desc' },
+            }).catch(() => []),
+            prisma.serviceRequest.findMany({
+              where: { propertyId: { in: ownerPropIds }, ...(companyId ? { companyId } : {}) },
+              orderBy: { createdAt: 'desc' },
+            }).catch(() => []),
+          ]);
+          invoices = invRes;
+          payments = payRes;
+          maintenance = srRes;
+        }
       } else if (entityType === 'workorder' || entityType === 'servicerequest') {
         if (entityType === 'servicerequest') {
           const sr = await prisma.serviceRequest.findUnique({ where: { id: entityId } }).catch(() => null);
@@ -760,6 +795,19 @@ export class RestoreBinController {
           }).catch((err) => {
             console.error('Failed to recreate restored owner in DB:', err);
           });
+        }
+
+        const snapshotPropIds = Array.isArray(entityData.properties)
+          ? entityData.properties.map((p: any) => (typeof p === 'string' ? p : p?.id)).filter(Boolean)
+          : [];
+        if (snapshotPropIds.length > 0) {
+          await prisma.property.updateMany({
+            where: {
+              id: { in: snapshotPropIds },
+              ...(companyId ? { companyId } : {}),
+            },
+            data: { ownerId: entityId },
+          }).catch(() => {});
         }
       } else if (entityType === 'ServiceRequest') {
         const existing = await prisma.serviceRequest.findUnique({ where: { id: entityId } }).catch(() => null);
