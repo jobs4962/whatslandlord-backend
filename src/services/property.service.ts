@@ -3,8 +3,31 @@ import { AppError } from '../utils/appError';
 import cloudinary from '../config/cloudinary';
 import { getManagerCompanyId } from '../utils/companyHelper';
 import { encrypt } from '../utils/crypto';
+import { getSoftDeletedSets, SoftDeletedSets } from '../utils/restoreBinFilter';
 
 export class PropertyService {
+  private formatPropertyResponse(p: any, softDeleted: SoftDeletedSets) {
+    const activeUnits = Array.isArray(p.units)
+      ? p.units
+          .filter((u: any) => !softDeleted.units.has(u.id))
+          .map((u: any) => ({
+            ...u,
+            tenants: Array.isArray(u.tenants)
+              ? u.tenants.filter((t: any) => !softDeleted.tenants.has(t.id) && t.status !== 'Inactive')
+              : u.tenants,
+          }))
+      : p.units;
+
+    return {
+      ...p,
+      units: activeUnits,
+      owner: p.owner && softDeleted.owners.has(p.owner.id) ? null : p.owner,
+      hasPaymentToken: !!p.encryptedPaymentToken,
+      encryptedPaymentToken: undefined,
+      paymentTokenIv: undefined,
+    };
+  }
+
   async getAllProperties(companyId?: string, user?: any) {
     if (!companyId && user?.roleName !== 'SuperAdmin' && user?.role !== 'SuperAdmin') {
       if ((user?.roleName === 'Owner' || user?.role === 'Owner') && user?.email) {
@@ -12,6 +35,8 @@ export class PropertyService {
           where: { email: user.email },
         });
         if (owner) {
+          const softDeleted = await getSoftDeletedSets(owner.companyId || undefined);
+          if (softDeleted.owners.has(owner.id)) return [];
           const properties = await prisma.property.findMany({
             where: { ownerId: owner.id, status: { notIn: ['Inactive', 'Deleted'] } },
             include: {
@@ -29,24 +54,22 @@ export class PropertyService {
               },
             },
           });
-          return properties.map((p: any) => ({
-            ...p,
-            hasPaymentToken: !!p.encryptedPaymentToken,
-            encryptedPaymentToken: undefined,
-            paymentTokenIv: undefined,
-          }));
+          return properties
+            .filter((p: any) => !softDeleted.properties.has(p.id) && !softDeleted.inactiveProperties.has(p.id))
+            .map((p: any) => this.formatPropertyResponse(p, softDeleted));
         }
       }
       return [];
     }
 
+    const softDeleted = await getSoftDeletedSets(companyId);
     let whereClause: any = companyId ? { companyId, status: { notIn: ['Inactive', 'Deleted'] } } : { status: { notIn: ['Inactive', 'Deleted'] } };
 
     if ((user?.roleName === 'Owner' || user?.role === 'Owner') && user?.email) {
       const owner = await prisma.owner.findFirst({
         where: { email: user.email, ...(companyId ? { companyId } : {}) },
       });
-      if (owner) {
+      if (owner && !softDeleted.owners.has(owner.id)) {
         whereClause.ownerId = owner.id;
       } else {
         return [];
@@ -71,12 +94,14 @@ export class PropertyService {
       },
     });
 
-    return properties.map((p: any) => ({
-      ...p,
-      hasPaymentToken: !!p.encryptedPaymentToken,
-      encryptedPaymentToken: undefined,
-      paymentTokenIv: undefined,
-    }));
+    return properties
+      .filter(
+        (p: any) =>
+          !softDeleted.properties.has(p.id) &&
+          !softDeleted.inactiveProperties.has(p.id) &&
+          !(p.ownerId && softDeleted.owners.has(p.ownerId))
+      )
+      .map((p: any) => this.formatPropertyResponse(p, softDeleted));
   }
 
   async getPropertyById(id: string, companyId?: string) {
@@ -99,12 +124,8 @@ export class PropertyService {
     });
     if (!prop) throw new AppError('Property not found.', 404, 'NOT_FOUND');
 
-    return {
-      ...prop,
-      hasPaymentToken: !!prop.encryptedPaymentToken,
-      encryptedPaymentToken: undefined,
-      paymentTokenIv: undefined,
-    };
+    const softDeleted = await getSoftDeletedSets(companyId || prop.companyId || undefined);
+    return this.formatPropertyResponse(prop, softDeleted);
   }
 
   async createProperty(data: any, file?: any) {

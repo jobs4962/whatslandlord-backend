@@ -686,6 +686,10 @@ export class PortalController {
         where: companyId ? { email: userEmail, companyId } : { email: userEmail },
       });
       if (owner) {
+        const softDeletedOwner = await getSoftDeletedSets(companyId || owner.companyId || undefined);
+        if (softDeletedOwner.owners.has(owner.id)) {
+          return [];
+        }
         whereClause.ownerId = owner.id;
       } else if (companyId) {
         whereClause.companyId = companyId;
@@ -704,10 +708,18 @@ export class PortalController {
 
     whereClause.status = { notIn: ['Inactive', 'Deleted'] };
 
-    return prisma.property.findMany({
+    const softDeleted = await getSoftDeletedSets(companyId);
+    const props = await prisma.property.findMany({
       where: whereClause,
       include: { units: true, buildings: true },
     });
+
+    return props
+      .filter((p) => !softDeleted.properties.has(p.id) && !softDeleted.inactiveProperties.has(p.id))
+      .map((p) => ({
+        ...p,
+        units: (p.units || []).filter((u: any) => !softDeleted.units.has(u.id)),
+      }));
   }
 
   // --- Owner Portal Views ---
@@ -720,8 +732,10 @@ export class PortalController {
         return sendSuccess({ res, data: [] });
       }
 
+      const softDeleted = await getSoftDeletedSets(req.user?.companyId);
+
       // 1. Fetch real rent payments (Income)
-      const payments = await prisma.rentPayment.findMany({
+      const rawPayments = await prisma.rentPayment.findMany({
         where: { 
           propertyId: { in: propertyIds },
           NOT: { referenceNumber: { startsWith: 'REFUND-' } },
@@ -729,6 +743,12 @@ export class PortalController {
         include: { property: true, tenant: true },
         orderBy: { paidDate: 'desc' },
       });
+      const payments = rawPayments.filter(
+        (p: any) =>
+          !softDeleted.payments.has(p.id) &&
+          !(p.unitId && softDeleted.units.has(p.unitId)) &&
+          !(p.tenantId && softDeleted.tenants.has(p.tenantId))
+      );
 
       const formattedPayments = payments.map((p: any) => ({
         id: p.id,
@@ -856,12 +876,19 @@ export class PortalController {
         return sendSuccess({ res, data: [] });
       }
 
-      const payments = await prisma.rentPayment.findMany({
+      const softDeleted = await getSoftDeletedSets(req.user?.companyId);
+      const rawPayments = await prisma.rentPayment.findMany({
         where: { 
           propertyId: { in: propertyIds },
           NOT: { referenceNumber: { startsWith: 'REFUND-' } },
         },
       });
+      const payments = rawPayments.filter(
+        (p: any) =>
+          !softDeleted.payments.has(p.id) &&
+          !(p.unitId && softDeleted.units.has(p.unitId)) &&
+          !(p.tenantId && softDeleted.tenants.has(p.tenantId))
+      );
 
       // Fetch all real recorded expenses from Expense Tracker
       const allExpenses = await prisma.expense.findMany();
@@ -909,24 +936,22 @@ export class PortalController {
       const properties = await this.getPropertiesForOwner(req);
       const propertyIds = properties.map((p) => p.id);
 
-      let srWhere: any = {};
-      let woWhere: any = {};
-
-      if (propertyIds.length > 0) {
-        srWhere.propertyId = { in: propertyIds };
-        woWhere.propertyId = { in: propertyIds };
-      }
-
-      if (companyId) {
-        srWhere.companyId = companyId;
-        woWhere.companyId = companyId;
-      }
-
-      if (propertyIds.length === 0 && !companyId) {
+      if (propertyIds.length === 0) {
         return sendSuccess({ res, data: [] });
       }
 
-      const [serviceRequests, workOrders] = await Promise.all([
+      const softDeleted = await getSoftDeletedSets(companyId);
+
+      const srWhere: any = {
+        propertyId: { in: propertyIds },
+        ...(companyId ? { companyId } : {}),
+      };
+      const woWhere: any = {
+        propertyId: { in: propertyIds },
+        ...(companyId ? { companyId } : {}),
+      };
+
+      const [rawServiceRequests, rawWorkOrders] = await Promise.all([
         prisma.serviceRequest.findMany({
           where: srWhere,
           orderBy: { createdAt: 'desc' },
@@ -937,6 +962,16 @@ export class PortalController {
           orderBy: { createdAt: 'desc' },
         }),
       ]);
+      const serviceRequests = rawServiceRequests.filter(
+        (sr: any) =>
+          !softDeleted.serviceRequests.has(sr.id) &&
+          !isDeletedUnitRecord(softDeleted, sr.propertyId, sr.unitNumber)
+      );
+      const workOrders = rawWorkOrders.filter(
+        (wo: any) =>
+          !softDeleted.workOrders.has(wo.id) &&
+          !(wo.unitId && softDeleted.units.has(wo.unitId))
+      );
 
       const formattedSRs = serviceRequests.map((sr: any, idx: number) => {
         const estCost = Number(sr.estimatedCost || 0);
@@ -1278,13 +1313,21 @@ export class PortalController {
         });
       }
 
+      const softDeleted = await getSoftDeletedSets(req.user?.companyId);
+
       // Real rental revenue
-      const payments = await prisma.rentPayment.findMany({
+      const rawPayments = await prisma.rentPayment.findMany({
         where: { 
           propertyId: { in: propertyIds },
           NOT: { referenceNumber: { startsWith: 'REFUND-' } },
         },
       });
+      const payments = rawPayments.filter(
+        (p: any) =>
+          !softDeleted.payments.has(p.id) &&
+          !(p.unitId && softDeleted.units.has(p.unitId)) &&
+          !(p.tenantId && softDeleted.tenants.has(p.tenantId))
+      );
       const revenue = payments.reduce((sum, p) => sum + (p.amount || 0), 0);
 
       // Real property operating expenses
@@ -1363,13 +1406,21 @@ export class PortalController {
         });
       }
 
+      const softDeleted = await getSoftDeletedSets(req.user?.companyId);
+
       // Real rental revenue
-      const payments = await prisma.rentPayment.findMany({
+      const rawPayments = await prisma.rentPayment.findMany({
         where: { 
           propertyId: { in: propertyIds },
           NOT: { referenceNumber: { startsWith: 'REFUND-' } },
         },
       });
+      const payments = rawPayments.filter(
+        (p: any) =>
+          !softDeleted.payments.has(p.id) &&
+          !(p.unitId && softDeleted.units.has(p.unitId)) &&
+          !(p.tenantId && softDeleted.tenants.has(p.tenantId))
+      );
       const monthlyIncome = payments.reduce((sum, p) => sum + (p.amount || 0), 0);
 
       // Real operating expenses
@@ -2236,16 +2287,16 @@ export class PortalController {
     try {
       const companyId = req.user?.companyId;
       let whereClause: any = companyId ? { companyId } : {};
+      const softDeleted = await getSoftDeletedSets(companyId);
 
       if (((req.user as any)?.role === 'Tenant' || req.user?.roleName === 'Tenant') && req.user?.email) {
         const tenant = await prisma.tenant.findFirst({
           where: { email: req.user.email, ...(companyId ? { companyId } : {}) },
         });
-        if (tenant) {
-          whereClause = { tenantId: tenant.id, ...(companyId ? { companyId } : {}) };
-        } else {
+        if (!tenant || String(tenant.status || '') === 'Inactive' || softDeleted.tenants.has(tenant.id)) {
           return sendSuccess({ res, data: [] });
         }
+        whereClause = { tenantId: tenant.id, ...(companyId ? { companyId } : {}) };
       } else if (companyId) {
         whereClause = {
           companyId,
@@ -2256,7 +2307,7 @@ export class PortalController {
         };
       }
 
-      const invoices = await prisma.invoice.findMany({
+      const rawInvoices = await prisma.invoice.findMany({
         where: whereClause,
         include: { tenant: true },
         orderBy: { dueDate: 'asc' },
@@ -2267,6 +2318,13 @@ export class PortalController {
           orderBy: { dueDate: 'asc' },
         });
       });
+      const invoices = rawInvoices.filter(
+        (inv: any) =>
+          !softDeleted.invoices.has(inv.id) &&
+          !(inv.tenantId && softDeleted.tenants.has(inv.tenantId)) &&
+          !(inv.propertyId && (softDeleted.properties.has(inv.propertyId) || softDeleted.inactiveProperties.has(inv.propertyId))) &&
+          !isDeletedUnitRecord(softDeleted, inv.propertyId, inv.unitNumber)
+      );
       return sendSuccess({ res, data: invoices });
     } catch (error) {
       next(error);
@@ -3684,35 +3742,72 @@ ${leaseSummaryText}`,
         });
       }
 
-      // Fetch strictly THIS logged-in tenant's real-time accounting, lease & maintenance data
-      const [leaseRec, tenantInvoices, tenantPayments, activeMaintenance]: any[] = await Promise.all([
-        prisma.lease.findFirst({
-          where: { tenantId: tenant.id },
-          include: { property: true, unit: true },
-          orderBy: { startDate: 'desc' },
-        }),
-        prisma.invoice.findMany({
-          where: {
-            tenantId: tenant.id,
-            status: { notIn: ['Draft', 'Void', 'Cancelled'] },
-          },
-          orderBy: { dueDate: 'asc' },
-        }),
-        prisma.rentPayment.findMany({
-          where: { tenantId: tenant.id },
-          orderBy: { paidDate: 'desc' },
-        }),
-        prisma.serviceRequest.findMany({
-          where: { tenantId: tenant.id },
-          orderBy: { createdAt: 'desc' },
-          take: 5,
-        }),
-      ]);
+      const softDeleted = await getSoftDeletedSets(tenant.companyId || undefined);
+      const isTenantInactive = String(tenant.status || '') === 'Inactive' || softDeleted.tenants.has(tenant.id);
 
-      const rentAmount = Number(leaseRec?.rentAmount ?? tenant.unit?.rentAmount ?? 0);
-      const depositAmount = Number(leaseRec?.depositAmount ?? tenant.unit?.securityDeposit ?? 0);
-      const propertyName = leaseRec?.property?.name || tenant.unit?.property?.name || 'Property';
-      const unitNumber = leaseRec?.unit?.unitNumber || tenant.unit?.unitNumber || 'Unit';
+      // Fetch strictly THIS logged-in tenant's real-time accounting, lease & maintenance data
+      const [rawLeases, rawTenantInvoices, rawTenantPayments, rawMaintenance]: any[] = isTenantInactive
+        ? [[], [], [], []]
+        : await Promise.all([
+            prisma.lease.findMany({
+              where: { tenantId: tenant.id },
+              include: { property: true, unit: true },
+              orderBy: { startDate: 'desc' },
+            }),
+            prisma.invoice.findMany({
+              where: {
+                tenantId: tenant.id,
+                status: { notIn: ['Draft', 'Void', 'Cancelled'] },
+              },
+              orderBy: { dueDate: 'asc' },
+            }),
+            prisma.rentPayment.findMany({
+              where: { tenantId: tenant.id },
+              orderBy: { paidDate: 'desc' },
+            }),
+            prisma.serviceRequest.findMany({
+              where: { tenantId: tenant.id },
+              orderBy: { createdAt: 'desc' },
+              take: 5,
+            }),
+          ]);
+
+      const leaseRec =
+        (rawLeases || []).find(
+          (l: any) =>
+            !(l.propertyId && (softDeleted.properties.has(l.propertyId) || softDeleted.inactiveProperties.has(l.propertyId))) &&
+            !(l.unitId && softDeleted.units.has(l.unitId)) &&
+            l.property?.status !== 'Deleted' &&
+            l.property?.status !== 'Inactive'
+        ) || null;
+      const tenantInvoices = (rawTenantInvoices || []).filter(
+        (inv: any) =>
+          !softDeleted.invoices.has(inv.id) &&
+          !(inv.propertyId && (softDeleted.properties.has(inv.propertyId) || softDeleted.inactiveProperties.has(inv.propertyId))) &&
+          !isDeletedUnitRecord(softDeleted, inv.propertyId, inv.unitNumber)
+      );
+      const tenantPayments = (rawTenantPayments || []).filter(
+        (p: any) =>
+          !softDeleted.payments.has(p.id) &&
+          !(p.propertyId && (softDeleted.properties.has(p.propertyId) || softDeleted.inactiveProperties.has(p.propertyId))) &&
+          !(p.unitId && softDeleted.units.has(p.unitId))
+      );
+      const activeMaintenance = (rawMaintenance || []).filter(
+        (sr: any) =>
+          !softDeleted.serviceRequests.has(sr.id) &&
+          !(sr.propertyId && (softDeleted.properties.has(sr.propertyId) || softDeleted.inactiveProperties.has(sr.propertyId))) &&
+          !isDeletedUnitRecord(softDeleted, sr.propertyId, sr.unitNumber)
+      );
+
+      const isActiveAssignedUnit =
+        tenant.unit &&
+        !(tenant.unitId && softDeleted.units.has(tenant.unitId)) &&
+        !softDeleted.properties.has(tenant.unit.propertyId) &&
+        !softDeleted.inactiveProperties.has(tenant.unit.propertyId);
+      const rentAmount = Number(leaseRec?.rentAmount ?? (isActiveAssignedUnit ? tenant.unit?.rentAmount : 0) ?? 0);
+      const depositAmount = Number(leaseRec?.depositAmount ?? (isActiveAssignedUnit ? tenant.unit?.securityDeposit : 0) ?? 0);
+      const propertyName = leaseRec?.property?.name || (isActiveAssignedUnit ? tenant.unit?.property?.name : null) || 'Property';
+      const unitNumber = leaseRec?.unit?.unitNumber || (isActiveAssignedUnit ? tenant.unit?.unitNumber : null) || 'Unit';
       const tenantName = `${tenant.firstName || ''} ${tenant.lastName || ''}`.trim() || 'Resident';
       const leaseStart = leaseRec?.startDate ? new Date(leaseRec.startDate).toISOString().split('T')[0] : 'N/A';
       const leaseEnd = leaseRec?.endDate ? new Date(leaseRec.endDate).toISOString().split('T')[0] : 'N/A';
