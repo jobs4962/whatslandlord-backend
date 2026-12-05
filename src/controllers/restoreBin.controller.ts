@@ -4,7 +4,14 @@ import { sendSuccess } from '../utils/apiResponse';
 import { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import { AppError } from '../utils/appError';
 import { v4 as uuidv4 } from 'uuid';
-import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter';
+import { getSoftDeletedSets, isDeletedUnitRecord, SoftDeletedSets } from '../utils/restoreBinFilter';
+import {
+  purgeLeasePermanently,
+  purgeOwnerPermanently,
+  purgePropertyPermanently,
+  purgeTenantPermanently,
+  purgeUnitPermanently,
+} from '../utils/permanentDeleteHelper';
 
 export class RestoreBinController {
   // Ensure the table exists dynamically
@@ -122,6 +129,119 @@ export class RestoreBinController {
     }
   }
 
+  private async loadFilteredPortfolioArchive(
+    propIds: string[],
+    companyId: string | undefined,
+    softDeleted: SoftDeletedSets
+  ) {
+    if (propIds.length === 0) {
+      return { invoices: [] as any[], payments: [] as any[], maintenance: [] as any[] };
+    }
+
+    const cleanUnit = (val: any) => String(val || '').replace(/^unit\s+/i, '').toLowerCase().trim();
+    const nonDeletedUnits = await prisma.unit
+      .findMany({
+        where: {
+          propertyId: { in: propIds },
+          ...(softDeleted.units.size > 0 ? { id: { notIn: Array.from(softDeleted.units) } } : {}),
+        },
+        select: { id: true, propertyId: true, unitNumber: true },
+      })
+      .catch(() => []);
+
+    const activeUnitIds = new Set(nonDeletedUnits.map((u) => u.id));
+    const activeUnitKeys = new Set(
+      nonDeletedUnits
+        .filter((u) => u.propertyId && cleanUnit(u.unitNumber))
+        .map((u) => `${u.propertyId}::${cleanUnit(u.unitNumber)}`)
+    );
+
+    const activeUnitLeases =
+      activeUnitIds.size > 0
+        ? await prisma.lease
+            .findMany({
+              where: { unitId: { in: Array.from(activeUnitIds) } },
+              select: { tenantId: true, propertyId: true },
+            })
+            .catch(() => [])
+        : [];
+    const activeLeaseTenantKeys = new Set(
+      activeUnitLeases.filter((l) => l.tenantId && l.propertyId).map((l) => `${l.propertyId}::${l.tenantId}`)
+    );
+
+    const [invRes, payRes, srRes, inactiveTenants] = await Promise.all([
+      prisma.invoice
+        .findMany({
+          where: { propertyId: { in: propIds }, ...(companyId ? { companyId } : {}) },
+          include: { tenant: { select: { status: true } } },
+          orderBy: { dueDate: 'desc' },
+        })
+        .catch(() => []),
+      prisma.rentPayment
+        .findMany({
+          where: { propertyId: { in: propIds }, ...(companyId ? { companyId } : {}) },
+          include: {
+            tenant: { select: { firstName: true, lastName: true, status: true } },
+            lease: { select: { unitId: true } },
+          },
+          orderBy: { paidDate: 'desc' },
+        })
+        .catch(() => []),
+      prisma.serviceRequest
+        .findMany({
+          where: { propertyId: { in: propIds }, ...(companyId ? { companyId } : {}) },
+          orderBy: { createdAt: 'desc' },
+        })
+        .catch(() => []),
+      prisma.tenant
+        .findMany({
+          where: { status: 'Inactive' as any, ...(companyId ? { companyId } : {}) },
+          select: { id: true },
+        })
+        .catch(() => []),
+    ]);
+
+    const inactiveTenantIds = new Set(inactiveTenants.map((t: any) => t.id));
+    const isActiveTenant = (tenantId: string | null | undefined, tenantObj?: any) => {
+      if (tenantId && (softDeleted.tenants.has(tenantId) || inactiveTenantIds.has(tenantId))) return false;
+      if (tenantObj && String(tenantObj.status || '') === 'Inactive') return false;
+      return true;
+    };
+
+    const matchesActiveUnit = (propId: string | null | undefined, unitNum: string | null | undefined, tenantId?: string | null) => {
+      const cleaned = cleanUnit(unitNum);
+      if (propId && cleaned) return activeUnitKeys.has(`${propId}::${cleaned}`);
+      if (propId && tenantId) return activeLeaseTenantKeys.has(`${propId}::${tenantId}`);
+      return false;
+    };
+
+    const invoices = invRes.filter(
+      (inv: any) =>
+        !softDeleted.invoices.has(inv.id) &&
+        !isDeletedUnitRecord(softDeleted, inv.propertyId, inv.unitNumber) &&
+        isActiveTenant(inv.tenantId, inv.tenant) &&
+        matchesActiveUnit(inv.propertyId, inv.unitNumber, inv.tenantId)
+    );
+
+    const payments = payRes.filter((p: any) => {
+      if (softDeleted.payments.has(p.id)) return false;
+      if (!isActiveTenant(p.tenantId, p.tenant)) return false;
+      const resolvedUnitId = p.unitId || p.lease?.unitId || null;
+      if (resolvedUnitId) return activeUnitIds.has(resolvedUnitId);
+      return Boolean(p.propertyId && p.tenantId && activeLeaseTenantKeys.has(`${p.propertyId}::${p.tenantId}`));
+    });
+
+    const maintenance = srRes.filter(
+      (sr: any) =>
+        !softDeleted.serviceRequests.has(sr.id) &&
+        !isDeletedUnitRecord(softDeleted, sr.propertyId, sr.unitNumber) &&
+        isActiveTenant(sr.tenantId) &&
+        matchesActiveUnit(sr.propertyId, sr.unitNumber, sr.tenantId)
+    );
+
+    return { invoices, payments, maintenance };
+  }
+
   async getDetails(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
       await RestoreBinController.ensureTable();
@@ -223,30 +343,10 @@ export class RestoreBinController {
         );
       } else if (entityType === 'property') {
         const softDeleted = await getSoftDeletedSets(companyId || undefined);
-        const [invRes, payRes, srRes] = await Promise.all([
-          prisma.invoice.findMany({
-            where: { propertyId: entityId, ...(companyId ? { companyId } : {}) },
-            orderBy: { dueDate: 'desc' },
-          }).catch(() => []),
-          prisma.rentPayment.findMany({
-            where: { propertyId: entityId, ...(companyId ? { companyId } : {}) },
-            include: { tenant: { select: { firstName: true, lastName: true } } },
-            orderBy: { paidDate: 'desc' },
-          }).catch(() => []),
-          prisma.serviceRequest.findMany({
-            where: { propertyId: entityId, ...(companyId ? { companyId } : {}) },
-            orderBy: { createdAt: 'desc' },
-          }).catch(() => []),
-        ]);
-        invoices = invRes.filter(
-          (inv: any) => !softDeleted.invoices.has(inv.id) && !isDeletedUnitRecord(softDeleted, inv.propertyId, inv.unitNumber)
-        );
-        payments = payRes.filter(
-          (p: any) => !softDeleted.payments.has(p.id) && !(p.unitId && softDeleted.units.has(p.unitId))
-        );
-        maintenance = srRes.filter(
-          (sr: any) => !softDeleted.serviceRequests.has(sr.id) && !isDeletedUnitRecord(softDeleted, sr.propertyId, sr.unitNumber)
-        );
+        const filtered = await this.loadFilteredPortfolioArchive([entityId], companyId, softDeleted);
+        invoices = filtered.invoices;
+        payments = filtered.payments;
+        maintenance = filtered.maintenance;
       } else if (entityType === 'lease') {
         const payRes = await prisma.rentPayment.findMany({
           where: { leaseId: entityId, ...(companyId ? { companyId } : {}) },
@@ -322,34 +422,10 @@ export class RestoreBinController {
           (pid) => !softDeleted.properties.has(pid) && !inactivePropIds.has(pid)
         );
         if (ownerPropIds.length > 0) {
-          const [invRes, payRes, srRes] = await Promise.all([
-            prisma.invoice.findMany({
-              where: { propertyId: { in: ownerPropIds }, ...(companyId ? { companyId } : {}) },
-              orderBy: { dueDate: 'desc' },
-            }).catch(() => []),
-            prisma.rentPayment.findMany({
-              where: { propertyId: { in: ownerPropIds }, ...(companyId ? { companyId } : {}) },
-              include: { tenant: { select: { firstName: true, lastName: true } } },
-              orderBy: { paidDate: 'desc' },
-            }).catch(() => []),
-            prisma.serviceRequest.findMany({
-              where: { propertyId: { in: ownerPropIds }, ...(companyId ? { companyId } : {}) },
-              orderBy: { createdAt: 'desc' },
-            }).catch(() => []),
-          ]);
-          invoices = invRes.filter(
-            (inv: any) => !softDeleted.invoices.has(inv.id) && !isDeletedUnitRecord(softDeleted, inv.propertyId, inv.unitNumber)
-          );
-          payments = payRes.filter(
-            (p: any) =>
-              !softDeleted.payments.has(p.id) &&
-              !(p.unitId && softDeleted.units.has(p.unitId))
-          );
-          maintenance = srRes.filter(
-            (sr: any) =>
-              !softDeleted.serviceRequests.has(sr.id) &&
-              !isDeletedUnitRecord(softDeleted, sr.propertyId, sr.unitNumber)
-          );
+          const filtered = await this.loadFilteredPortfolioArchive(ownerPropIds, companyId, softDeleted);
+          invoices = filtered.invoices;
+          payments = filtered.payments;
+          maintenance = filtered.maintenance;
         }
       } else if (entityType === 'workorder' || entityType === 'servicerequest') {
         if (entityType === 'servicerequest') {
@@ -1409,6 +1485,46 @@ export class RestoreBinController {
     }
   }
 
+  private async permanentlyEraseEntity(item: any) {
+    const entityType = String(item?.entityType || '');
+    const entityId = String(item?.entityId || '');
+    if (!entityType || !entityId) return;
+
+    let snapshot: any = {};
+    try {
+      snapshot = typeof item.data === 'string' ? JSON.parse(item.data) : item.data || {};
+    } catch {
+      snapshot = {};
+    }
+
+    await prisma.$transaction(
+      async (tx) => {
+        if (entityType === 'Property') {
+          await purgePropertyPermanently(tx, entityId);
+        } else if (entityType === 'Unit') {
+          await purgeUnitPermanently(tx, entityId, snapshot);
+        } else if (entityType === 'Tenant') {
+          await purgeTenantPermanently(tx, entityId, snapshot);
+        } else if (entityType === 'Lease') {
+          await purgeLeasePermanently(tx, entityId);
+        } else if (entityType === 'WorkOrder') {
+          await tx.workOrder.deleteMany({ where: { id: entityId } }).catch(() => {});
+        } else if (entityType === 'ServiceRequest') {
+          await tx.serviceRequest.deleteMany({ where: { id: entityId } }).catch(() => {});
+        } else if (entityType === 'Invoice') {
+          await tx.invoice.deleteMany({ where: { id: entityId } }).catch(() => {});
+        } else if (entityType === 'Payment' || entityType === 'RentPayment') {
+          await tx.rentPayment.deleteMany({ where: { id: entityId } }).catch(() => {});
+        } else if (entityType === 'Vendor') {
+          await tx.vendor.deleteMany({ where: { id: entityId } }).catch(() => {});
+        } else if (entityType === 'Owner') {
+          await purgeOwnerPermanently(tx, entityId, snapshot);
+        }
+      },
+      { maxWait: 10000, timeout: 30000 }
+    );
+  }
+
   async permanentDelete(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
       await RestoreBinController.ensureTable();
@@ -1443,50 +1559,14 @@ export class RestoreBinController {
       const item = items[0];
       const { entityType, entityId } = item;
 
-      // Permanently remove source entity from DB if it exists
       try {
-        if (entityType === 'Property') {
-          await prisma.unit.deleteMany({ where: { propertyId: entityId } }).catch(() => {});
-          await prisma.building.deleteMany({ where: { propertyId: entityId } }).catch(() => {});
-          await prisma.property.delete({ where: { id: entityId } }).catch(() => {});
-        } else if (entityType === 'Unit') {
-          await prisma.unit.delete({ where: { id: entityId } }).catch(() => {});
-        } else if (entityType === 'Tenant') {
-          await prisma.tenant.delete({ where: { id: entityId } }).catch(() => {});
-        } else if (entityType === 'Lease') {
-          await prisma.lease.delete({ where: { id: entityId } }).catch(() => {});
-        } else if (entityType === 'WorkOrder') {
-          await prisma.workOrder.delete({ where: { id: entityId } }).catch(() => {});
-        } else if (entityType === 'ServiceRequest') {
-          await prisma.serviceRequest.delete({ where: { id: entityId } }).catch(() => {});
-        } else if (entityType === 'Invoice') {
-          await prisma.invoice.delete({ where: { id: entityId } }).catch(() => {});
-        } else if (entityType === 'Payment' || entityType === 'RentPayment') {
-          await prisma.rentPayment.delete({ where: { id: entityId } }).catch(() => {});
-        } else if (entityType === 'Vendor') {
-          await prisma.vendor.delete({ where: { id: entityId } }).catch(() => {});
-        } else if (entityType === 'Owner') {
-          const ownedProps = await prisma.property.findMany({ where: { ownerId: entityId }, select: { id: true } }).catch(() => []);
-          const ownedPropIds = ownedProps.map((p) => p.id);
-          await prisma.ownerDistribution.deleteMany({ where: { ownerId: entityId } }).catch(() => {});
-          await prisma.ownerDocument.deleteMany({ where: { ownerId: entityId } }).catch(() => {});
-          if (ownedPropIds.length > 0) {
-            await prisma.invoice.deleteMany({ where: { propertyId: { in: ownedPropIds } } }).catch(() => {});
-            await prisma.rentPayment.deleteMany({ where: { propertyId: { in: ownedPropIds } } }).catch(() => {});
-            await prisma.lease.deleteMany({ where: { propertyId: { in: ownedPropIds } } }).catch(() => {});
-            await prisma.workOrder.deleteMany({ where: { propertyId: { in: ownedPropIds } } }).catch(() => {});
-            await prisma.unit.deleteMany({ where: { propertyId: { in: ownedPropIds } } }).catch(() => {});
-            await prisma.building.deleteMany({ where: { propertyId: { in: ownedPropIds } } }).catch(() => {});
-            await prisma.property.deleteMany({ where: { id: { in: ownedPropIds } } }).catch(() => {});
-          }
-          await prisma.owner.delete({ where: { id: entityId } }).catch(() => {});
-        }
+        await this.permanentlyEraseEntity(item);
       } catch (err) {
         console.warn('Permanent delete from DB table encountered error, continuing:', err);
       }
 
       // Remove from restore_bin
-      await prisma.$executeRawUnsafe(`DELETE FROM restore_bin WHERE id = ?`, id);
+      await prisma.$executeRawUnsafe(`DELETE FROM restore_bin WHERE id = ? OR entityId = ?`, id, entityId);
 
       return sendSuccess({
         res,
@@ -1506,23 +1586,32 @@ export class RestoreBinController {
       const userEmail = req.user?.email;
       const userRole = (req.user as any)?.roleName;
 
-      let query = 'DELETE FROM restore_bin WHERE 1=1';
+      let whereSql = ' WHERE 1=1';
       const params: any[] = [];
 
       if (companyId) {
-        query += ' AND companyId = ?';
+        whereSql += ' AND companyId = ?';
         params.push(companyId);
       } else {
-        query += ' AND companyId IS NULL';
+        whereSql += ' AND companyId IS NULL';
       }
 
       const isSuperOrAdmin = userRole === 'Super Admin' || userRole === 'Admin' || userRole === 'Company Admin';
       if (!isSuperOrAdmin && (userId || userEmail)) {
-        query += ' AND (deletedByUserId = ? OR deletedByEmail = ? OR deletedBy = ?)';
+        whereSql += ' AND (deletedByUserId = ? OR deletedByEmail = ? OR deletedBy = ?)';
         params.push(userId || '', userEmail || '', userEmail || '');
       }
 
-      await prisma.$executeRawUnsafe(query, ...params);
+      const itemsToErase = (await prisma.$queryRawUnsafe(`SELECT * FROM restore_bin${whereSql}`, ...params).catch(() => [])) as any[];
+      for (const binItem of itemsToErase) {
+        try {
+          await this.permanentlyEraseEntity(binItem);
+        } catch (err) {
+          console.warn('EmptyBin permanent erase error ignored:', err);
+        }
+      }
+
+      await prisma.$executeRawUnsafe(`DELETE FROM restore_bin${whereSql}`, ...params);
 
       return sendSuccess({
         res,

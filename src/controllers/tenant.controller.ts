@@ -9,6 +9,7 @@ import { getManagerCompanyId } from '../utils/companyHelper.js';
 import { ensureRole } from '../utils/roleHelper.js';
 import { emailService } from '../services/email.service';
 import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter.js';
+import { purgeTenantPermanently } from '../utils/permanentDeleteHelper.js';
 
 export class TenantController {
   async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -471,66 +472,7 @@ export class TenantController {
       }
 
       await prisma.$transaction(async (tx) => {
-        // 1. Delete rent payments linked to tenant
-        await tx.rentPayment.deleteMany({
-          where: { tenantId: id },
-        });
-
-        // 2. Delete invoices linked to tenant
-        await tx.invoice.deleteMany({
-          where: { tenantId: id },
-        });
-
-        // 3. Delete leases linked to tenant (MoveIn, MoveOut, and LeaseRenewal have onDelete: Cascade with Lease)
-        await tx.lease.deleteMany({
-          where: { tenantId: id },
-        });
-
-        // 4. Delete charges & deposits linked to tenant
-        await tx.charge.deleteMany({
-          where: { tenantId: id },
-        });
-        await tx.deposit.deleteMany({
-          where: { tenantId: id },
-        });
-
-        // 5. Delete payment plans, screening reports, insurance policies
-        await tx.paymentPlan.deleteMany({
-          where: { tenantId: id },
-        });
-        await tx.screeningReport.deleteMany({
-          where: { tenantId: id },
-        });
-        await tx.insurancePolicy.deleteMany({
-          where: { tenantId: id },
-        });
-        await tx.tenantDocument.deleteMany({
-          where: { tenantId: id },
-        });
-        await tx.serviceRequest.deleteMany({
-          where: { tenantId: id },
-        });
-
-        // 6. Delete login user safely
-        if (tenant.email) {
-          const normEmail = tenant.email.trim().toLowerCase();
-          const users = await tx.user.findMany({ where: { email: normEmail }, select: { id: true } });
-          const userIds = users.map(u => u.id);
-          if (userIds.length > 0) {
-            await tx.auditLog.updateMany({
-              where: { userId: { in: userIds } },
-              data: { userId: null }
-            });
-            await tx.user.deleteMany({
-              where: { email: normEmail },
-            });
-          }
-        }
-
-        // 7. Finally, delete the Tenant itself
-        await tx.tenant.delete({
-          where: { id },
-        });
+        await purgeTenantPermanently(tx, id, tenant);
       });
 
       return sendSuccess({ res, data: { success: true } });

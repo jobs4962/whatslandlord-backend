@@ -5,6 +5,7 @@ import { sendSuccess } from '../utils/apiResponse';
 import { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import { AppError } from '../utils/appError';
 import { getSoftDeletedSets } from '../utils/restoreBinFilter';
+import { purgeUnitPermanently } from '../utils/permanentDeleteHelper';
 import { emailService } from '../services/email.service';
 import {
   getNewYorkDate,
@@ -315,17 +316,11 @@ export class UnitController {
       });
       if (!check) throw new AppError('Unit not found.', 404, 'NOT_FOUND');
 
-      const bareUnitNum = String(check.unitNumber || '').replace(/^unit\s+/i, '').trim();
-      const unitVariants = Array.from(new Set([check.unitNumber, bareUnitNum, `Unit ${bareUnitNum}`].filter(Boolean)));
-
       await prisma.$transaction(async (tx) => {
-        await tx.invoice.deleteMany({ where: { unitNumber: { in: unitVariants }, propertyId: check?.propertyId } });
-        await tx.serviceRequest.deleteMany({ where: { unitNumber: { in: unitVariants }, propertyId: check?.propertyId } });
-        await tx.rentPayment.deleteMany({ where: { unitId: id } });
-        await tx.moveIn.deleteMany({ where: { unitId: id } });
-        await tx.moveOut.deleteMany({ where: { unitId: id } });
-        await tx.lease.deleteMany({ where: { unitId: id } });
-        await tx.unit.delete({ where: { id } });
+        await purgeUnitPermanently(tx, id, {
+          propertyId: check?.propertyId,
+          unitNumber: check?.unitNumber,
+        });
       });
       return sendSuccess({ res, data: { success: true } });
     } catch (error) {

@@ -4,6 +4,7 @@ import cloudinary from '../config/cloudinary';
 import { getManagerCompanyId } from '../utils/companyHelper';
 import { encrypt } from '../utils/crypto';
 import { getSoftDeletedSets, SoftDeletedSets } from '../utils/restoreBinFilter';
+import { purgePropertyPermanently } from '../utils/permanentDeleteHelper';
 
 export class PropertyService {
   private formatPropertyResponse(p: any, softDeleted: SoftDeletedSets) {
@@ -606,14 +607,8 @@ export class PropertyService {
 
     // Permanent delete
     return await prisma.$transaction(async (tx) => {
-      await tx.invoice.deleteMany({ where: { propertyId: id } });
-      await tx.rentPayment.deleteMany({ where: { propertyId: id } });
-      await tx.ownerDocument.deleteMany({ where: { propertyId: id } });
-      await tx.lease.deleteMany({ where: { propertyId: id } });
-      await tx.workOrder.deleteMany({ where: { propertyId: id } });
-      await tx.unit.deleteMany({ where: { propertyId: id } });
-      await tx.building.deleteMany({ where: { propertyId: id } });
-      return await tx.property.delete({ where: { id } });
+      await purgePropertyPermanently(tx, id);
+      return prop;
     });
   }
 }

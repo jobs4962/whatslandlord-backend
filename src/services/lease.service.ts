@@ -2,6 +2,7 @@ import prisma from '../config/database';
 import { getValidUserId } from '../utils/auditHelper';
 import { AppError } from '../utils/appError';
 import { getSoftDeletedSets } from '../utils/restoreBinFilter';
+import { purgeLeasePermanently } from '../utils/permanentDeleteHelper';
 
 export class LeaseService {
   async getAllLeases(companyId?: string) {
@@ -175,15 +176,19 @@ export class LeaseService {
   }
 
   async deleteLease(id: string, companyId?: string) {
+    let targetLease: any = null;
     if (companyId) {
-      const lease = await prisma.lease.findFirst({
+      targetLease = await prisma.lease.findFirst({
         where: { id, companyId },
       });
-      if (!lease) throw new AppError('Lease not found.', 404, 'NOT_FOUND');
+      if (!targetLease) throw new AppError('Lease not found.', 404, 'NOT_FOUND');
+    } else {
+      targetLease = await prisma.lease.findUnique({ where: { id } });
     }
-    return prisma.lease.delete({
-      where: { id },
+    await prisma.$transaction(async (tx) => {
+      await purgeLeasePermanently(tx, id);
     });
+    return targetLease;
   }
 }
 

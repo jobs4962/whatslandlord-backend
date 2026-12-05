@@ -7,6 +7,7 @@ import { getManagerCompanyId } from '../utils/companyHelper.js';
 import { AppError } from '../utils/appError.js';
 import { ensureRole } from '../utils/roleHelper.js';
 import { getSoftDeletedSets } from '../utils/restoreBinFilter.js';
+import { purgeOwnerPermanently } from '../utils/permanentDeleteHelper.js';
 
 export class OwnerController {
   async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -255,102 +256,7 @@ export class OwnerController {
 
       await prisma.$transaction(
         async (tx) => {
-          // 1. Delete associated owner distributions
-          await tx.ownerDistribution.deleteMany({
-            where: { ownerId: id },
-          });
-
-          // 2. Delete associated owner documents
-          await tx.ownerDocument.deleteMany({
-            where: { ownerId: id },
-          });
-
-          // 3. Find properties owned by this owner
-          const properties = await tx.property.findMany({
-            where: { ownerId: id },
-            select: { id: true },
-          });
-
-          for (const prop of properties) {
-            const propertyId = prop.id;
-
-            // Delete rent payments linked to property
-            await tx.rentPayment.deleteMany({
-              where: { propertyId },
-            });
-
-            // Find leases linked to property and clean up MoveIn / MoveOut / Leases
-            const leases = await tx.lease.findMany({
-              where: { propertyId },
-              select: { id: true },
-            });
-            const leaseIds = leases.map((l) => l.id);
-            if (leaseIds.length > 0) {
-              await tx.moveIn.deleteMany({
-                where: { leaseId: { in: leaseIds } },
-              });
-              await tx.moveOut.deleteMany({
-                where: { leaseId: { in: leaseIds } },
-              });
-              await tx.lease.deleteMany({
-                where: { propertyId },
-              });
-            }
-
-            // Delete work orders linked to property
-            await tx.workOrder.deleteMany({
-              where: { propertyId },
-            });
-
-            // Delete service requests linked to property
-            await tx.serviceRequest.deleteMany({
-              where: { propertyId },
-            });
-
-            // Delete tenant documents linked to property
-            await tx.tenantDocument.deleteMany({
-              where: { propertyId },
-            });
-
-            // Delete owner documents linked to property
-            await tx.ownerDocument.deleteMany({
-              where: { propertyId },
-            });
-
-            // Delete units and buildings
-            await tx.unit.deleteMany({
-              where: { propertyId },
-            });
-            await tx.building.deleteMany({
-              where: { propertyId },
-            });
-
-            // Delete property
-            await tx.property.delete({
-              where: { id: propertyId },
-            });
-          }
-
-          // 3.5 Delete associated user record safely
-          if (ownerExists.email) {
-            const normEmail = ownerExists.email.trim().toLowerCase();
-            const users = await tx.user.findMany({ where: { email: normEmail }, select: { id: true } });
-            const userIds = users.map(u => u.id);
-            if (userIds.length > 0) {
-              await tx.auditLog.updateMany({
-                where: { userId: { in: userIds } },
-                data: { userId: null }
-              });
-              await tx.user.deleteMany({
-                where: { email: normEmail },
-              });
-            }
-          }
-
-          // 4. Finally delete the owner record
-          await tx.owner.delete({
-            where: { id },
-          });
+          await purgeOwnerPermanently(tx, id, ownerExists);
         },
         { maxWait: 10000, timeout: 30000 }
       );
