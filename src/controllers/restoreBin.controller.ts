@@ -1004,6 +1004,9 @@ export class RestoreBinController {
           if (!propRec) {
             throw new Error('Cannot restore invoice because its linked Property no longer exists.');
           }
+          if (propRec.status === 'Deleted' || propRec.status === 'Inactive') {
+            throw new Error('Cannot restore invoice while its linked Property or Owner is deleted. Please restore the Property/Owner first.');
+          }
         }
 
         const invAmount = Math.max(0, Number(entityData.amount) || 0);
@@ -1130,6 +1133,9 @@ export class RestoreBinController {
         }
         if (!propRec) {
           throw new Error('Cannot restore payment because its linked Property no longer exists.');
+        }
+        if (propRec.status === 'Deleted' || propRec.status === 'Inactive') {
+          throw new Error('Cannot restore payment while its linked Property or Owner is deleted. Please restore the Property/Owner first.');
         }
 
         if (!leaseId) {
