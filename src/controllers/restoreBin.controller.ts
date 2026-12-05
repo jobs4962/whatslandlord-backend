@@ -4,6 +4,7 @@ import { sendSuccess } from '../utils/apiResponse';
 import { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import { AppError } from '../utils/appError';
 import { v4 as uuidv4 } from 'uuid';
+import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter';
 
 export class RestoreBinController {
   // Ensure the table exists dynamically
@@ -278,6 +279,7 @@ export class RestoreBinController {
           }
         }
       } else if (entityType === 'owner') {
+        const softDeleted = await getSoftDeletedSets(companyId || undefined);
         const snapshotPropIds = Array.isArray(snapshot?.properties)
           ? snapshot.properties.map((p: any) => (typeof p === 'string' ? p : p?.id)).filter(Boolean)
           : [];
@@ -289,9 +291,12 @@ export class RestoreBinController {
             ],
             ...(companyId ? { companyId } : {}),
           },
-          select: { id: true },
+          select: { id: true, status: true },
         }).catch(() => []);
-        const ownerPropIds = Array.from(new Set([...snapshotPropIds, ...dbProps.map((p) => p.id)]));
+        const inactivePropIds = new Set(dbProps.filter((p) => p.status === ('Inactive' as any)).map((p) => p.id));
+        const ownerPropIds = Array.from(new Set([...snapshotPropIds, ...dbProps.map((p) => p.id)])).filter(
+          (pid) => !softDeleted.properties.has(pid) && !inactivePropIds.has(pid)
+        );
         if (ownerPropIds.length > 0) {
           const [invRes, payRes, srRes] = await Promise.all([
             prisma.invoice.findMany({
@@ -308,9 +313,19 @@ export class RestoreBinController {
               orderBy: { createdAt: 'desc' },
             }).catch(() => []),
           ]);
-          invoices = invRes;
-          payments = payRes;
-          maintenance = srRes;
+          invoices = invRes.filter(
+            (inv: any) => !softDeleted.invoices.has(inv.id) && !isDeletedUnitRecord(softDeleted, inv.propertyId, inv.unitNumber)
+          );
+          payments = payRes.filter(
+            (p: any) =>
+              !softDeleted.payments.has(p.id) &&
+              !(p.unitId && softDeleted.units.has(p.unitId))
+          );
+          maintenance = srRes.filter(
+            (sr: any) =>
+              !softDeleted.serviceRequests.has(sr.id) &&
+              !isDeletedUnitRecord(softDeleted, sr.propertyId, sr.unitNumber)
+          );
         }
       } else if (entityType === 'workorder' || entityType === 'servicerequest') {
         if (entityType === 'servicerequest') {
@@ -575,6 +590,7 @@ export class RestoreBinController {
         }
       }
     } else if (entityType === 'Owner') {
+      const softDeleted = await getSoftDeletedSets(item.companyId || undefined);
       const snapshotPropIds = Array.isArray(entityData?.properties)
         ? entityData.properties.map((p: any) => (typeof p === 'string' ? p : p?.id)).filter(Boolean)
         : [];
@@ -594,14 +610,18 @@ export class RestoreBinController {
         },
       }).catch(() => []);
 
+      const activeOwnerProps = ownerProps.filter(
+        (p) => !softDeleted.properties.has(p.id) && p.status !== ('Inactive' as any)
+      );
       const ownerUnitIds = new Set<string>();
       const unitTenantPairs: Array<{ unitId: string; unitNumber: string; tenantId: string }> = [];
       const savedMap: Array<{ unitId: string; unitNumber: string; tenantId: string | null }> = Array.isArray(entityData?.ownerUnitTenants)
         ? entityData.ownerUnitTenants
         : [];
 
-      for (const p of ownerProps) {
+      for (const p of activeOwnerProps) {
         for (const u of p.units || []) {
+          if (softDeleted.units.has(u.id)) continue;
           ownerUnitIds.add(u.id);
           const fromSnapshot = savedMap.find((m) => m.unitId === u.id)?.tenantId;
           const prevTId = fromSnapshot || u.leases?.[0]?.tenantId || null;
@@ -692,6 +712,14 @@ export class RestoreBinController {
 
       if (entityType === 'Property') {
         const existing = await prisma.property.findUnique({ where: { id: entityId } }).catch(() => null);
+        const softDeleted = await getSoftDeletedSets(item.companyId || companyId || undefined);
+        const linkedOwnerId = existing?.ownerId || entityData.ownerId || null;
+        if (linkedOwnerId && softDeleted.owners.has(linkedOwnerId)) {
+          throw new AppError(
+            'Cannot restore property because its linked Owner is currently in the Restore Bin. Restore the Owner first.',
+            400
+          );
+        }
         if (existing) {
           await prisma.property.update({
             where: { id: entityId },
@@ -713,9 +741,36 @@ export class RestoreBinController {
           });
         }
       } else if (entityType === 'Unit') {
+        const existing = await prisma.unit.findUnique({
+          where: { id: entityId },
+          include: { property: { select: { id: true, status: true, ownerId: true } } },
+        }).catch(() => null);
+        const softDeleted = await getSoftDeletedSets(item.companyId || companyId || undefined);
+        const linkedPropId = existing?.propertyId || entityData.propertyId || null;
+        if (linkedPropId) {
+          const propRec =
+            existing?.property ||
+            (await prisma.property
+              .findUnique({ where: { id: linkedPropId }, select: { id: true, status: true, ownerId: true } })
+              .catch(() => null));
+          if (!propRec) {
+            throw new AppError('Cannot restore unit because its parent Property no longer exists.', 400);
+          }
+          if (softDeleted.properties.has(linkedPropId) || propRec.status === 'Deleted' || propRec.status === 'Inactive') {
+            throw new AppError(
+              'Cannot restore unit because its parent Property or Owner is currently deleted or inactive. Restore the Owner/Property first.',
+              400
+            );
+          }
+          if (propRec.ownerId && softDeleted.owners.has(propRec.ownerId)) {
+            throw new AppError(
+              'Cannot restore unit because its linked Owner is currently in the Restore Bin. Restore the Owner first.',
+              400
+            );
+          }
+        }
         const conflictCheck = await this.evaluateRestoreConflict(item, entityData);
         const purgeConflicts = Boolean(req.body?.purgeConflicts) || conflictCheck.hasConflict;
-        const existing = await prisma.unit.findUnique({ where: { id: entityId } }).catch(() => null);
 
         if (purgeConflicts && existing) {
           const bareUnit = String(existing.unitNumber || '').replace(/^unit\s+/i, '').trim();
@@ -736,7 +791,7 @@ export class RestoreBinController {
           let restoredStatus = entityData.status && entityData.status !== 'Inactive' ? entityData.status : 'Vacant';
           if (prevTenantId) {
             const prevTenant = await prisma.tenant.findUnique({ where: { id: prevTenantId }, select: { id: true, unitId: true, status: true } }).catch(() => null);
-            if (prevTenant && !prevTenant.unitId && prevTenant.status !== 'Inactive') {
+            if (prevTenant && !prevTenant.unitId && prevTenant.status !== 'Inactive' && !softDeleted.tenants.has(prevTenant.id)) {
               await prisma.tenant.update({ where: { id: prevTenant.id }, data: { unitId: entityId } }).catch(() => {});
               restoredStatus = 'Occupied';
             }
@@ -774,11 +829,22 @@ export class RestoreBinController {
             console.error('Failed to purge conflicts while restoring tenant:', err);
           });
         } else if (existing) {
+          const softDeleted = await getSoftDeletedSets(item.companyId || companyId || undefined);
           const prevUnitId = entityData.previousUnitId || entityData.unitId || null;
           let restoredUnitId: string | null = null;
-          if (prevUnitId) {
-            const prevUnit = await prisma.unit.findUnique({ where: { id: prevUnitId }, select: { id: true, status: true } }).catch(() => null);
-            if (prevUnit && prevUnit.status !== 'Occupied') {
+          if (prevUnitId && !softDeleted.units.has(prevUnitId)) {
+            const prevUnit = await prisma.unit.findUnique({
+              where: { id: prevUnitId },
+              include: { property: { select: { id: true, status: true, ownerId: true } } },
+            }).catch(() => null);
+            const isParentDeletedOrInactive =
+              !prevUnit ||
+              !prevUnit.property ||
+              softDeleted.properties.has(prevUnit.propertyId) ||
+              prevUnit.property.status === 'Deleted' ||
+              prevUnit.property.status === 'Inactive' ||
+              (prevUnit.property.ownerId && softDeleted.owners.has(prevUnit.property.ownerId));
+            if (prevUnit && !isParentDeletedOrInactive && prevUnit.status !== 'Occupied') {
               restoredUnitId = prevUnit.id;
               await prisma.unit.update({ where: { id: prevUnit.id }, data: { status: 'Occupied' as any } }).catch(() => {});
             }
@@ -876,7 +942,11 @@ export class RestoreBinController {
           },
         }).catch(() => []);
 
-        const allPropIds = ownerProps.map((p) => p.id);
+        const softDeleted = await getSoftDeletedSets(item.companyId || companyId || undefined);
+        const restorableProps = ownerProps.filter(
+          (p) => !softDeleted.properties.has(p.id) && p.status !== ('Inactive' as any)
+        );
+        const allPropIds = restorableProps.map((p) => p.id);
         if (allPropIds.length > 0) {
           await prisma.property.updateMany({
             where: { id: { in: allPropIds } },
@@ -887,10 +957,13 @@ export class RestoreBinController {
         const savedMap: Array<{ unitId: string; unitNumber: string; tenantId: string | null }> = Array.isArray(entityData?.ownerUnitTenants)
           ? entityData.ownerUnitTenants
           : [];
-        const ownerUnitIds = new Set(ownerProps.flatMap((p) => (p.units || []).map((u) => u.id)));
+        const ownerUnitIds = new Set(
+          restorableProps.flatMap((p) => (p.units || []).filter((u) => !softDeleted.units.has(u.id)).map((u) => u.id))
+        );
 
-        for (const p of ownerProps) {
+        for (const p of restorableProps) {
           for (const u of p.units || []) {
+            if (softDeleted.units.has(u.id)) continue;
             const prevTenantId = savedMap.find((m) => m.unitId === u.id)?.tenantId || u.leases?.[0]?.tenantId || null;
             if (!prevTenantId) continue;
 
@@ -912,7 +985,7 @@ export class RestoreBinController {
                 await tx.lease.deleteMany({ where: { unitId: u.id } });
                 await tx.unit.update({ where: { id: u.id }, data: { status: 'Vacant' as any } });
               }).catch(() => {});
-            } else if (prevTenant && !prevTenant.unitId && prevTenant.status !== 'Inactive') {
+            } else if (prevTenant && !prevTenant.unitId && prevTenant.status !== 'Inactive' && !softDeleted.tenants.has(prevTenant.id)) {
               await prisma.tenant.update({ where: { id: prevTenant.id }, data: { unitId: u.id } }).catch(() => {});
               await prisma.unit.update({ where: { id: u.id }, data: { status: 'Occupied' as any } }).catch(() => {});
             }
