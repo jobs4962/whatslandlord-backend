@@ -5,6 +5,7 @@ import { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import cloudinary from '../config/cloudinary';
 import { createNotification } from '../services/notification.helper';
 import { getNewYorkDateStr } from '../services/billingAutomation.service';
+import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter';
 
 export class PortalController {
   // --- Helper to get tenant for logged in user ---
@@ -47,35 +48,46 @@ export class PortalController {
       const tenant = await this.getTenantForUser(req);
       let leases: any[] = [];
       if (tenant) {
-        leases = await prisma.lease.findMany({
-          where: { tenantId: tenant.id },
-          include: {
-            property: {
-              include: {
-                owner: true,
-                company: true,
+        const softDeleted = await getSoftDeletedSets(tenant.companyId || undefined);
+        const isTenantInactive = String(tenant.status || '') === 'Inactive' || softDeleted.tenants.has(tenant.id);
+        if (!isTenantInactive) {
+          const rawLeases = await prisma.lease.findMany({
+            where: { tenantId: tenant.id },
+            include: {
+              property: {
+                include: {
+                  owner: true,
+                  company: true,
+                },
               },
+              unit: true,
+              tenant: true,
             },
-            unit: true,
-            tenant: true,
-          },
-        });
+          });
+          leases = rawLeases.filter(
+            (l: any) =>
+              !(l.propertyId && (softDeleted.properties.has(l.propertyId) || softDeleted.inactiveProperties.has(l.propertyId))) &&
+              !(l.unitId && softDeleted.units.has(l.unitId)) &&
+              l.property?.status !== 'Deleted' &&
+              l.property?.status !== 'Inactive'
+          );
 
-        const leaseDocs = await prisma.tenantDocument.findMany({
-          where: {
-            tenantId: tenant.id,
-            category: { in: ['Lease', 'Leasing', 'Rental Agreement'] },
-          },
-          orderBy: { uploadedAt: 'desc' },
-        });
+          const leaseDocs = await prisma.tenantDocument.findMany({
+            where: {
+              tenantId: tenant.id,
+              category: { in: ['Lease', 'Leasing', 'Rental Agreement'] },
+            },
+            orderBy: { uploadedAt: 'desc' },
+          });
 
-        if (leaseDocs.length > 0) {
-          leases = leases.map((l: any) => ({
-            ...l,
-            documentUrl: leaseDocs[0].fileUrl,
-            documentName: leaseDocs[0].name,
-            leaseDocument: leaseDocs[0],
-          }));
+          if (leaseDocs.length > 0 && leases.length > 0) {
+            leases = leases.map((l: any) => ({
+              ...l,
+              documentUrl: leaseDocs[0].fileUrl,
+              documentName: leaseDocs[0].name,
+              leaseDocument: leaseDocs[0],
+            }));
+          }
         }
       }
 
@@ -88,7 +100,18 @@ export class PortalController {
   async getTenantLease(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
       const tenant = await this.getTenantForUser(req);
-      const lease = (tenant && tenant.leases && tenant.leases.length > 0) ? tenant.leases[0] : null;
+      const softDeleted = tenant ? await getSoftDeletedSets(tenant.companyId || undefined) : null;
+      const isTenantInactive = !tenant || !softDeleted || String(tenant.status || '') === 'Inactive' || softDeleted.tenants.has(tenant.id);
+      const activeLeasesForTenant = isTenantInactive
+        ? []
+        : (tenant.leases || []).filter(
+            (l: any) =>
+              !(l.propertyId && (softDeleted!.properties.has(l.propertyId) || softDeleted!.inactiveProperties.has(l.propertyId))) &&
+              !(l.unitId && softDeleted!.units.has(l.unitId)) &&
+              l.property?.status !== 'Deleted' &&
+              l.property?.status !== 'Inactive'
+          );
+      const lease = activeLeasesForTenant.length > 0 ? activeLeasesForTenant[0] : null;
 
       if (!lease) {
         return sendSuccess({
@@ -147,7 +170,10 @@ export class PortalController {
   async getTenantMetrics(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
       const tenant = await this.getTenantForUser(req);
-      if (!tenant) {
+      const softDeleted = tenant ? await getSoftDeletedSets(tenant.companyId || undefined) : null;
+      const isTenantInactive = !tenant || !softDeleted || String(tenant.status || '') === 'Inactive' || softDeleted.tenants.has(tenant.id);
+
+      if (isTenantInactive) {
         return sendSuccess({
           res,
           data: {
@@ -162,20 +188,32 @@ export class PortalController {
         });
       }
 
-      const activeLease = tenant.leases && tenant.leases.length > 0 ? tenant.leases[0] : null;
+      const activeTenantLeases = (tenant.leases || []).filter(
+        (l: any) =>
+          !(l.propertyId && (softDeleted!.properties.has(l.propertyId) || softDeleted!.inactiveProperties.has(l.propertyId))) &&
+          !(l.unitId && softDeleted!.units.has(l.unitId)) &&
+          l.property?.status !== 'Deleted' &&
+          l.property?.status !== 'Inactive'
+      );
+      const activeLease = activeTenantLeases.length > 0 ? activeTenantLeases[0] : null;
       const leaseExpiration = activeLease?.endDate 
         ? new Date(activeLease.endDate).toISOString().split('T')[0] 
         : 'N/A';
 
-      // Fetch tenant's payments to dynamically reconcile invoice balances
-      const allTenantPayments = await prisma.rentPayment.findMany({
+      // Fetch tenant's payments to dynamically reconcile invoice balances (excluding deleted properties/units)
+      const rawTenantPayments = await prisma.rentPayment.findMany({
         where: {
           OR: [
             { tenantId: tenant.id },
-            ...(tenant.unitId ? [{ unitId: tenant.unitId }] : []),
+            ...(tenant.unitId && !softDeleted!.units.has(tenant.unitId) ? [{ unitId: tenant.unitId }] : []),
           ],
         },
       });
+      const allTenantPayments = rawTenantPayments.filter(
+        (p: any) =>
+          !(p.propertyId && (softDeleted!.properties.has(p.propertyId) || softDeleted!.inactiveProperties.has(p.propertyId))) &&
+          !(p.unitId && softDeleted!.units.has(p.unitId))
+      );
 
       // Filter to successful/cleared payments
       const tenantPayments = allTenantPayments.filter((p: any) => {
@@ -183,7 +221,7 @@ export class PortalController {
         return s === 'paid' || s === 'partiallypaid' || s === 'cleared';
       });
 
-      const allTenantInvoices = await prisma.invoice.findMany({
+      const rawTenantInvoices = await prisma.invoice.findMany({
         where: { 
           tenantId: tenant.id, 
           status: { notIn: ['Draft', 'Void', 'Cancelled'] } 
@@ -191,6 +229,12 @@ export class PortalController {
         orderBy: {
           dueDate: 'asc'
         }
+      });
+      const allTenantInvoices = rawTenantInvoices.filter((inv: any) => {
+        if (softDeleted!.invoices.has(inv.id)) return false;
+        if (inv.propertyId && (softDeleted!.properties.has(inv.propertyId) || softDeleted!.inactiveProperties.has(inv.propertyId))) return false;
+        if (isDeletedUnitRecord(softDeleted!, inv.propertyId, inv.unitNumber)) return false;
+        return true;
       });
 
       // Reconcile each invoice with matched payments by invoiceId or billing month
