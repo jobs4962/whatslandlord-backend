@@ -1074,16 +1074,32 @@ export class RestoreBinController {
         }
       } else if (entityType === 'Payment' || entityType === 'RentPayment') {
         const targetCompanyId = item.companyId || companyId || entityData.companyId || null;
-        const payAmount = Math.max(0, Number(entityData.amount || 0));
-        const tenantId = entityData.tenantId || entityData.tenant?.id || null;
-        const propertyId = entityData.propertyId || entityData.property?.id || null;
-        const unitId = entityData.unitId || entityData.unit?.id || null;
-        let leaseId = entityData.leaseId || entityData.lease?.id || null;
+        const rawPay = entityData.rawPayment || {};
+        const payAmount = Math.max(0, Number(entityData.amount ?? rawPay.amount ?? 0));
+        const tenantId = entityData.tenantId || entityData.tenant?.id || rawPay.tenantId || null;
+        const propertyId = entityData.propertyId || entityData.property?.id || rawPay.propertyId || null;
+        let unitId = entityData.unitId || entityData.unit?.id || rawPay.unitId || null;
+        let leaseId = entityData.leaseId || entityData.lease?.id || rawPay.leaseId || null;
 
         // Verify required parent records exist and are not themselves in restore_bin
-        const [tenantRec, propRec, unitRec, binConflicts] = await Promise.all([
+        const [tenantRec, propRec] = await Promise.all([
           tenantId ? prisma.tenant.findUnique({ where: { id: tenantId } }).catch(() => null) : Promise.resolve(null),
           propertyId ? prisma.property.findUnique({ where: { id: propertyId } }).catch(() => null) : Promise.resolve(null),
+        ]);
+
+        if (!unitId && tenantRec?.unitId) {
+          unitId = tenantRec.unitId;
+        }
+        if (!unitId && propertyId && (entityData.unitNumber || rawPay.unitNumber)) {
+          const cleanU = String(entityData.unitNumber || rawPay.unitNumber).replace(/^unit\s+/i, '').trim();
+          const matchedU = await prisma.unit.findFirst({
+            where: { propertyId, unitNumber: { in: [String(entityData.unitNumber || rawPay.unitNumber), cleanU, `Unit ${cleanU}`] } },
+            select: { id: true },
+          }).catch(() => null);
+          if (matchedU?.id) unitId = matchedU.id;
+        }
+
+        const [unitRec, binConflicts] = await Promise.all([
           unitId ? prisma.unit.findUnique({ where: { id: unitId } }).catch(() => null) : Promise.resolve(null),
           prisma.$queryRawUnsafe(
             `SELECT entityType, entityId, data FROM restore_bin WHERE entityId IN (?, ?, ?)`,
@@ -1109,15 +1125,18 @@ export class RestoreBinController {
           const types = Array.from(new Set(binConflicts.map((b: any) => b.entityType))).join(', ');
           throw new Error(`Cannot restore payment while its linked ${types} is still in Restore Bin. Please restore that first.`);
         }
-        if (!tenantRec || !propRec || !unitRec) {
-          throw new Error('Cannot restore payment because its linked Property, Unit, or Resident no longer exists.');
+        if (!tenantRec) {
+          throw new Error('Cannot restore payment because its linked Resident no longer exists.');
+        }
+        if (!propRec) {
+          throw new Error('Cannot restore payment because its linked Property no longer exists.');
         }
 
         if (!leaseId) {
           const fallbackLease = await prisma.lease.findFirst({
             where: {
               tenantId: tenantRec.id,
-              unitId: unitRec.id,
+              ...(unitRec?.id ? { unitId: unitRec.id } : {}),
               ...(targetCompanyId ? { companyId: targetCompanyId } : {}),
             },
             orderBy: { startDate: 'desc' },
@@ -1143,7 +1162,7 @@ export class RestoreBinController {
                 id: entityId,
                 tenantId: tenantRec.id,
                 propertyId: propRec.id,
-                unitId: unitRec.id,
+                unitId: unitRec?.id || null,
                 leaseId,
                 amount: payAmount,
                 dueDate: dueDateObj,
