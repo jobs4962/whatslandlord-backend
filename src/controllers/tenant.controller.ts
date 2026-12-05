@@ -268,15 +268,20 @@ export class TenantController {
       if (!tenant) throw new AppError('Tenant not found.', 404, 'NOT_FOUND');
 
       const softDeleted = await getSoftDeletedSets(companyId);
-      const isUnitDeleted = tenant.unitId && softDeleted.units.has(tenant.unitId);
+      const isUnitDeleted = Boolean(
+        (tenant.unitId && softDeleted.units.has(tenant.unitId)) ||
+        (tenant.unit?.propertyId && (softDeleted.properties.has(tenant.unit.propertyId) || softDeleted.inactiveProperties.has(tenant.unit.propertyId)))
+      );
       const filteredInvoices = ((tenant as any).invoices || []).filter((inv: any) => {
         if (softDeleted.invoices.has(inv.id)) return false;
-        if (inv.propertyId && softDeleted.properties.has(inv.propertyId)) return false;
+        if (inv.propertyId && (softDeleted.properties.has(inv.propertyId) || softDeleted.inactiveProperties.has(inv.propertyId))) return false;
         if (isDeletedUnitRecord(softDeleted, inv.propertyId, inv.unitNumber)) return false;
         return true;
       });
       const filteredLeases = ((tenant as any).leases || []).filter(
-        (l: any) => !(l.unitId && softDeleted.units.has(l.unitId))
+        (l: any) =>
+          !(l.unitId && softDeleted.units.has(l.unitId)) &&
+          !(l.propertyId && (softDeleted.properties.has(l.propertyId) || softDeleted.inactiveProperties.has(l.propertyId)))
       );
 
       const balanceDue = Number(
