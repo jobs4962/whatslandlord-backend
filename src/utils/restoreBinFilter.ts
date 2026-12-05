@@ -5,6 +5,7 @@ export interface SoftDeletedSets {
   units: Set<string>;
   deletedUnitKeys: Set<string>;
   tenants: Set<string>;
+  leases: Set<string>;
   owners: Set<string>;
   invoices: Set<string>;
   payments: Set<string>;
@@ -36,6 +37,7 @@ export async function getSoftDeletedSets(companyId?: string): Promise<SoftDelete
     units: new Set<string>(),
     deletedUnitKeys: new Set<string>(),
     tenants: new Set<string>(),
+    leases: new Set<string>(),
     owners: new Set<string>(),
     invoices: new Set<string>(),
     payments: new Set<string>(),
@@ -56,6 +58,7 @@ export async function getSoftDeletedSets(companyId?: string): Promise<SoftDelete
       if (type === 'property') sets.properties.add(id);
       else if (type === 'unit') sets.units.add(id);
       else if (type === 'tenant') sets.tenants.add(id);
+      else if (type === 'lease') sets.leases.add(id);
       else if (type === 'owner') sets.owners.add(id);
       else if (type === 'invoice') sets.invoices.add(id);
       else if (type === 'payment' || type === 'rentpayment') sets.payments.add(id);

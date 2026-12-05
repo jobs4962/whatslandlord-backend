@@ -986,7 +986,70 @@ export class RestoreBinController {
           });
         }
       } else if (entityType === 'Lease') {
-        const existing = await prisma.lease.findUnique({ where: { id: entityId } }).catch(() => null);
+        const existing = await prisma.lease.findUnique({
+          where: { id: entityId },
+          include: {
+            property: { select: { id: true, status: true, ownerId: true } },
+            unit: { select: { id: true, status: true } },
+            tenant: { select: { id: true, status: true } },
+          },
+        }).catch(() => null);
+        const softDeleted = await getSoftDeletedSets(item.companyId || companyId || undefined);
+        const linkedPropId = existing?.propertyId || entityData.propertyId || null;
+        const linkedUnitId = existing?.unitId || entityData.unitId || null;
+        const linkedTenantId = existing?.tenantId || entityData.tenantId || null;
+
+        if (linkedPropId) {
+          const propRec =
+            existing?.property ||
+            (await prisma.property
+              .findUnique({ where: { id: linkedPropId }, select: { id: true, status: true, ownerId: true } })
+              .catch(() => null));
+          if (!propRec) {
+            throw new AppError('Cannot restore lease because its parent Property no longer exists.', 400);
+          }
+          if (softDeleted.properties.has(linkedPropId) || propRec.status === 'Deleted' || propRec.status === 'Inactive') {
+            throw new AppError(
+              'Cannot restore lease while its linked Property or Owner is deleted or inactive. Restore the Owner/Property first.',
+              400
+            );
+          }
+          if (propRec.ownerId && softDeleted.owners.has(propRec.ownerId)) {
+            throw new AppError(
+              'Cannot restore lease while its linked Owner is in the Restore Bin. Restore the Owner first.',
+              400
+            );
+          }
+        }
+        if (linkedUnitId) {
+          const unitRec =
+            existing?.unit ||
+            (await prisma.unit.findUnique({ where: { id: linkedUnitId }, select: { id: true, status: true } }).catch(() => null));
+          if (!unitRec) {
+            throw new AppError('Cannot restore lease because its linked Unit no longer exists.', 400);
+          }
+          if (softDeleted.units.has(linkedUnitId)) {
+            throw new AppError(
+              'Cannot restore lease while its linked Unit is in the Restore Bin. Restore the Unit first.',
+              400
+            );
+          }
+        }
+        if (linkedTenantId) {
+          const tenantRec =
+            existing?.tenant ||
+            (await prisma.tenant.findUnique({ where: { id: linkedTenantId }, select: { id: true, status: true } }).catch(() => null));
+          if (!tenantRec) {
+            throw new AppError('Cannot restore lease because its linked Resident no longer exists.', 400);
+          }
+          if (softDeleted.tenants.has(linkedTenantId) || tenantRec.status === 'Inactive') {
+            throw new AppError(
+              'Cannot restore lease while its linked Resident is deleted or inactive. Restore or reactivate the Resident first.',
+              400
+            );
+          }
+        }
+
         if (existing) {
           await prisma.lease.update({
             where: { id: entityId },
@@ -1382,6 +1445,37 @@ export class RestoreBinController {
         const paidDateObj = entityData.paidDate && !isNaN(new Date(entityData.paidDate).getTime())
           ? new Date(entityData.paidDate)
           : dueDateObj;
+
+        // Require related deleted invoice in Restore Bin to be restored before restoring this payment
+        const linkedInvoiceId = entityData.invoiceId || rawPay.invoiceId || null;
+        const payMonthCheck = dueDateObj.toISOString().slice(0, 7);
+        const deletedInvoicesInBin = (await prisma
+          .$queryRawUnsafe(
+            `SELECT entityId, data FROM restore_bin WHERE LOWER(entityType) = 'invoice' ${targetCompanyId ? 'AND (companyId = ? OR companyId IS NULL)' : ''}`,
+            ...(targetCompanyId ? [targetCompanyId] : [])
+          )
+          .catch(() => [])) as any[];
+        const blockingDeletedInvoice = (deletedInvoicesInBin || []).find((row: any) => {
+          if (linkedInvoiceId && String(row.entityId) === String(linkedInvoiceId)) return true;
+          let invSnap: any = {};
+          try {
+            invSnap = typeof row.data === 'string' ? JSON.parse(row.data) : row.data || {};
+          } catch {
+            invSnap = {};
+          }
+          const invTId = invSnap.tenantId || invSnap.tenant?.id || null;
+          if (!invTId || invTId !== tenantRec.id) return false;
+          const invPropId = invSnap.propertyId || invSnap.property?.id || null;
+          if (invPropId && invPropId !== propRec.id) return false;
+          const invMonth = invSnap.dueDate ? String(invSnap.dueDate).slice(0, 7) : '';
+          return Boolean(invMonth && invMonth === payMonthCheck);
+        });
+        if (blockingDeletedInvoice) {
+          throw new AppError(
+            'Cannot restore payment because its related Invoice is still in the Restore Bin. Please restore the Invoice first.',
+            400
+          );
+        }
 
         await prisma.$transaction(async (tx: any) => {
           const existingPay = await tx.rentPayment.findUnique({ where: { id: entityId } }).catch(() => null);

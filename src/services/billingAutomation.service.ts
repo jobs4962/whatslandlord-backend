@@ -1,5 +1,6 @@
 import prisma from '../config/database';
 import { emailService } from './email.service';
+import { getSoftDeletedSets } from '../utils/restoreBinFilter';
 
 // Helper function to get YYYY-MM-DD in America/New_York timezone
 export function getNewYorkDateStr(input?: Date | string): string {
@@ -80,6 +81,7 @@ export function parseDateUTC(dateStr: string): Date | null {
 export async function generateAutoInvoices() {
   try {
     const today = getNewYorkDate();
+    const softDeleted = await getSoftDeletedSets();
 
     // Fetch active leases that have already started
     const activeLeases = await prisma.lease.findMany({
@@ -103,6 +105,15 @@ export async function generateAutoInvoices() {
 
     for (const lease of activeLeases) {
       if (!lease.tenantId || !lease.startDate) continue;
+      if (
+        softDeleted.leases.has(lease.id) ||
+        softDeleted.tenants.has(lease.tenantId) ||
+        (lease.unitId && softDeleted.units.has(lease.unitId)) ||
+        (lease.propertyId && (softDeleted.properties.has(lease.propertyId) || softDeleted.inactiveProperties.has(lease.propertyId))) ||
+        (lease.property?.ownerId && softDeleted.owners.has(lease.property.ownerId))
+      ) {
+        continue;
+      }
 
       const rawInvoiceStartStr = (lease.tenant as any)?.invoiceStartDate;
       const parsedInvoiceStart = rawInvoiceStartStr ? parseDateUTC(rawInvoiceStartStr) : null;
