@@ -178,6 +178,15 @@ export class SuperAdminController {
     }
   }
 
+  async getPaymentLogs(req: Request, res: Response, next: NextFunction) {
+    try {
+      const logs = await superAdminService.getPaymentLogs();
+      return sendSuccess({ res, data: logs });
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async createInvoice(req: Request, res: Response, next: NextFunction) {
     try {
       const invoice = await superAdminService.createInvoice(req.body);

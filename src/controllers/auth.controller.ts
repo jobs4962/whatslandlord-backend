@@ -60,10 +60,12 @@ export class AuthController {
   }
 
   async createHostedPayment(req: Request, res: Response, next: NextFunction) {
+    let attemptId: string | undefined;
     try {
-      const { amount, planName, description, email } = req.body;
-      if (email && typeof email === 'string' && email.trim().length > 0) {
-        const normalizedEmail = email.trim().toLowerCase();
+      const { amount, planName, description, email, companyName, contactName, phone, address } = req.body;
+      const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+
+      if (normalizedEmail) {
         const existingCompany = await prisma.company.findFirst({ where: { email: normalizedEmail } });
         if (existingCompany) {
           throw new AppError('Email address is already registered with a company. Please sign in instead.', 400, 'DUPLICATE_EMAIL');
@@ -77,12 +79,93 @@ export class AuthController {
         }
       }
 
-      const result = await authorizeNetService.getHostedPaymentToken({
-        amount: Number(amount) || 99,
-        planName: planName || 'Subscription Plan',
-        description: description || `SaaS Subscription Plan: ${planName}`,
+      const pricing = await superAdminService.resolvePlanPricing(planName, amount);
+      if (pricing.isFreeTrial || pricing.price <= 0) {
+        throw new AppError('Selected plan does not require gateway payment.', 400, 'FREE_TRIAL_NO_PAYMENT');
+      }
+
+      const initialLog = await superAdminService.recordPaymentAttempt({
+        companyName,
+        contactName,
+        email: normalizedEmail || 'pending-checkout@example.com',
+        phone,
+        address,
+        planName: pricing.planName,
+        planType: pricing.planType,
+        amount: pricing.price,
+        status: 'INITIATED',
       });
-      return sendSuccess({ res, data: result, message: 'Hosted payment token generated successfully.' });
+      attemptId = initialLog.id;
+
+      const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      const result = await authorizeNetService.getHostedPaymentToken({
+        amount: pricing.price,
+        planName: pricing.planName,
+        description: description || `SaaS Subscription Plan: ${pricing.planName}`,
+        returnBaseUrl: process.env.FRONTEND_URL || requestOrigin,
+      });
+
+      return sendSuccess({
+        res,
+        data: {
+          ...result,
+          amount: pricing.price,
+          planName: pricing.planName,
+          paymentAttemptId: attemptId,
+        },
+        message: 'Hosted payment token generated successfully.',
+      });
+    } catch (error: any) {
+      if (attemptId) {
+        await superAdminService.recordPaymentAttempt({
+          paymentAttemptId: attemptId,
+          email: (req.body?.email || 'unknown@example.com').toString().trim().toLowerCase(),
+          planName: req.body?.planName || 'Monthly Plan',
+          amount: Number(req.body?.amount) || 15,
+          status: 'FAILED',
+          failureReason: error?.message || 'Failed to initiate hosted payment session.',
+        }).catch(() => {});
+      }
+      next(error);
+    }
+  }
+
+  async logPaymentAttempt(req: Request, res: Response, next: NextFunction) {
+    try {
+      const {
+        paymentAttemptId,
+        status,
+        failureReason,
+        transactionId,
+        authCode,
+        email,
+        companyName,
+        contactName,
+        phone,
+        address,
+        planName,
+      } = req.body;
+
+      const allowedStatus = status === 'CANCELLED' ? 'CANCELLED' : 'FAILED';
+      const pricing = await superAdminService.resolvePlanPricing(planName);
+
+      const saved = await superAdminService.recordPaymentAttempt({
+        paymentAttemptId,
+        companyName,
+        contactName,
+        email: (email || 'unknown@example.com').toString().trim().toLowerCase(),
+        phone,
+        address,
+        planName: pricing.planName,
+        planType: pricing.planType,
+        amount: pricing.price,
+        status: allowedStatus,
+        transactionId: transactionId || null,
+        authCode: authCode || null,
+        failureReason: failureReason || (allowedStatus === 'CANCELLED' ? 'User cancelled payment checkout.' : 'Payment failed at gateway.'),
+      });
+
+      return sendSuccess({ res, data: saved, message: 'Payment attempt logged.' });
     } catch (error) {
       next(error);
     }

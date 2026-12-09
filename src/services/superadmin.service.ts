@@ -42,6 +42,8 @@ export class SuperAdminService {
     cardCvv?: string;
     cardName?: string;
     transactionId?: string;
+    authCode?: string;
+    paymentAttemptId?: string;
     isSuperadmin?: boolean;
   }) {
     // 0. Validate required input parameters
@@ -111,27 +113,14 @@ export class SuperAdminService {
       counter++;
     }
 
-    const planName = data.planName || 'Starter Plan';
-    let planPrice = Number(data.price) !== undefined && !isNaN(Number(data.price)) ? Number(data.price) : 99;
-    if (planName.toLowerCase().includes('enterprise')) {
-      planPrice = 499;
-    } else if (planName.toLowerCase().includes('pro')) {
-      planPrice = 199;
-    } else if (planName.toLowerCase().includes('trial') || planName.toLowerCase().includes('free')) {
-      planPrice = 0;
-    }
-
-    const isFreeTrial = planPrice === 0 || planName.toLowerCase().includes('trial') || planName.toLowerCase().includes('free');
-    const trialEndsAt = isFreeTrial ? new Date(Date.now() + 14 * 24 * 60 * 60 * 1000) : null;
-
-    // Fetch corresponding plan details from DB to assign proper limits
-    const dbPlans = await prisma.saaSPlan.findMany();
-    const matchingPlan = dbPlans.find(p => p.name.toLowerCase().includes(planName.toLowerCase().replace(' plan', '')) || planName.toLowerCase().includes(p.name.toLowerCase()));
-    const maxProperties = matchingPlan ? matchingPlan.maxProperties : (isFreeTrial ? 10 : 50);
-    const maxUnits = matchingPlan ? matchingPlan.maxUnits : (isFreeTrial ? 20 : 500);
+    const pricing = await this.resolvePlanPricing(data.planName, data.price, data.isSuperadmin);
+    const { planName, planType, isFreeTrial, trialEndsAt, planEndsAt, maxProperties, maxUnits } = pricing;
+    let planPrice = pricing.price;
 
     // 1. Process & Verify Subscription Payment via Authorize.Net Gateway
-    let gatewayTxId = data.transactionId || '';
+    let gatewayTxId = (data.transactionId || '').trim();
+    let verifiedAuthCode = data.authCode || null;
+
     if (!gatewayTxId) {
       if (data.isSuperadmin || isFreeTrial) {
         const now = new Date();
@@ -140,28 +129,45 @@ export class SuperAdminService {
         const randomPart = Math.random().toString(36).substring(2, 6).toUpperCase();
         gatewayTxId = isFreeTrial ? `TRIAL-${year}${month}-${randomPart}` : `REF-${year}${month}-${randomPart}`;
       } else {
-        throw new Error('Payment Transaction ID is required for registration.');
+        await this.recordPaymentAttempt({
+          paymentAttemptId: data.paymentAttemptId,
+          companyName: data.name,
+          contactName: data.contactName,
+          email: normalizedEmail,
+          phone: data.phone,
+          address: data.address,
+          planName,
+          planType,
+          amount: planPrice,
+          status: 'FAILED',
+          failureReason: 'Payment Transaction ID is required for registration.',
+        }).catch(() => {});
+        throw new AppError('Payment Transaction ID is required for paid plan registration.', 400, 'PAYMENT_REQUIRED');
       }
     }
 
     if (!data.isSuperadmin && !isFreeTrial) {
-      const verifyResult = await authorizeNetService.verifyTransaction(gatewayTxId);
+      const verifyResult = await authorizeNetService.verifyTransaction(gatewayTxId, planPrice);
       if (!verifyResult.success) {
-        try {
-          await this.createInvoice({
-            companyName: data.name,
-            amount: planPrice,
-            status: 'Failed',
-            dueDate: new Date(),
-            paidDate: null,
-            transactionId: gatewayTxId || `FAILED-${Date.now()}`,
-          });
-        } catch (e) {
-          console.error('Failed invoice log error:', e);
-        }
-        throw new Error(`Payment verification failed: ${verifyResult.message}`);
+        await this.recordPaymentAttempt({
+          paymentAttemptId: data.paymentAttemptId,
+          companyId: null,
+          companyName: data.name,
+          contactName: data.contactName,
+          email: normalizedEmail,
+          phone: data.phone,
+          address: data.address,
+          planName,
+          planType,
+          amount: planPrice,
+          status: 'FAILED',
+          transactionId: gatewayTxId,
+          failureReason: verifyResult.message,
+        }).catch(() => {});
+        throw new AppError(`Payment verification failed: ${verifyResult.message}`, 400, 'PAYMENT_FAILED');
       }
       planPrice = verifyResult.amount || planPrice;
+      verifiedAuthCode = verifyResult.authCode || verifiedAuthCode;
     }
 
     // 2. Create Company with Active status and plan limits
@@ -176,7 +182,9 @@ export class SuperAdminService {
           phone: data.phone || '',
           address: data.address?.trim() || null,
           planName: planName,
+          planType: planType,
           trialEndsAt: trialEndsAt,
+          planEndsAt: planEndsAt,
           maxProperties: maxProperties,
           maxUnits: maxUnits,
           storageUsed: '1.2 GB',
@@ -191,18 +199,21 @@ export class SuperAdminService {
           phone: data.phone?.trim() || company.phone,
           address: data.address?.trim() || company.address,
           planName: planName,
+          planType: planType,
           trialEndsAt: trialEndsAt,
+          planEndsAt: planEndsAt,
           maxProperties: maxProperties,
           maxUnits: maxUnits,
         } as any,
       });
     }
 
-    // 3. Log Superadmin Invoice / Revenue Record
+    // 3. Log Superadmin Invoice / Revenue & Payment History Record
     try {
       await this.createInvoice({
         companyId: company.id,
         companyName: company.name,
+        planType,
         amount: planPrice,
         status: 'Paid',
         dueDate: new Date(),
@@ -212,6 +223,25 @@ export class SuperAdminService {
     } catch (invErr) {
       console.warn('Could not log superadmin subscription invoice:', invErr);
     }
+
+    await this.recordPaymentAttempt({
+      paymentAttemptId: data.paymentAttemptId,
+      companyId: company.id,
+      companyName: company.name,
+      contactName: data.contactName,
+      email: normalizedEmail,
+      phone: data.phone,
+      address: data.address,
+      planName,
+      planType,
+      amount: planPrice,
+      status: 'PAID',
+      transactionId: gatewayTxId,
+      authCode: verifiedAuthCode,
+      paymentMethod: isFreeTrial ? 'Free Trial' : (data.isSuperadmin ? 'Admin Provisioned' : 'Authorize.Net'),
+    }).catch((logErr) => {
+      console.warn('Could not log SaaS payment history:', logErr);
+    });
 
 
 
@@ -349,6 +379,7 @@ export class SuperAdminService {
       // a. Webhooks & Integrations logs
       await tx.companyIntegration.deleteMany({ where: { companyId: id } });
       await tx.saaSInvoice.deleteMany({ where: { companyId: id } });
+      await tx.saaSPaymentLog.updateMany({ where: { companyId: id }, data: { companyId: null } });
       
       // b. Invoices & Payments
       await tx.rentPayment.deleteMany({ where: { companyId: id } });
@@ -1059,54 +1090,139 @@ export class SuperAdminService {
     const isYearly = data.planType === 'YEARLY';
     const amount = isYearly ? 120 : 15;
     const planName = isYearly ? 'Yearly Plan ($10/mo = $120/yr)' : 'Monthly Plan ($15/mo)';
-    let gatewayTxId = data.transactionId || '';
+    let gatewayTxId = (data.transactionId || '').trim();
+    let authCode: string | null = null;
 
-    // Execute Authorize.Net payment authorization if card details are passed
+    // Execute real Authorize.Net payment authorization or verify provided transaction ID
     if (data.cardNumber) {
       if (data.cardNumber.replace(/\s+/g, '').length < 13) {
+        const failMsg = 'Invalid credit card number provided.';
         await this.createInvoice({
           companyId: company.id,
           companyName: company.name,
+          planType: data.planType,
           amount,
           status: 'Failed',
           dueDate: new Date(),
           paidDate: null,
           transactionId: `FAILED-${Date.now()}`,
         });
-        throw new AppError('Invalid credit card number provided.', 400, 'PAYMENT_FAILED');
+        await this.recordPaymentAttempt({
+          companyId: company.id,
+          companyName: company.name,
+          contactName: company.contactName,
+          email: company.email,
+          phone: company.phone,
+          address: (company as any).address,
+          planName,
+          planType: data.planType,
+          amount,
+          status: 'FAILED',
+          failureReason: failMsg,
+        }).catch(() => {});
+        throw new AppError(failMsg, 400, 'PAYMENT_FAILED');
       }
 
-      const authNetResult = await authorizeNetService.chargePayment({
-        amount,
-        cardNumber: data.cardNumber,
-        expirationDate: data.cardExpiry,
-        cvv: data.cardCvv,
-        description: `SaaS Subscription: ${planName} for ${company.name}`,
-      }).catch((e: any) => {
-        console.error('Authorize.Net payment error:', e);
-        return null;
-      });
-
-      if (authNetResult && !authNetResult.success) {
+      let authNetResult;
+      try {
+        authNetResult = await authorizeNetService.chargePayment({
+          amount,
+          cardNumber: data.cardNumber,
+          expirationDate: data.cardExpiry,
+          cvv: data.cardCvv,
+          description: `SaaS Subscription: ${planName} for ${company.name}`,
+        });
+      } catch (e: any) {
+        const errMsg = e?.message || 'Unable to process payment via Authorize.Net.';
         await this.createInvoice({
           companyId: company.id,
           companyName: company.name,
+          planType: data.planType,
           amount,
           status: 'Failed',
           dueDate: new Date(),
           paidDate: null,
-          transactionId: authNetResult.transactionId || `FAILED-${Date.now()}`,
+          transactionId: `FAILED-${Date.now()}`,
         });
-        throw new AppError(`Payment failed via Authorize.Net: ${authNetResult.message}`, 400, 'PAYMENT_FAILED');
+        await this.recordPaymentAttempt({
+          companyId: company.id,
+          companyName: company.name,
+          contactName: company.contactName,
+          email: company.email,
+          phone: company.phone,
+          address: (company as any).address,
+          planName,
+          planType: data.planType,
+          amount,
+          status: 'FAILED',
+          failureReason: errMsg,
+        }).catch(() => {});
+        throw new AppError(`Payment failed via Authorize.Net: ${errMsg}`, 400, 'PAYMENT_FAILED');
       }
 
-      if (authNetResult && authNetResult.transactionId) {
-        gatewayTxId = authNetResult.transactionId;
+      if (!authNetResult || !authNetResult.success || !authNetResult.transactionId) {
+        const errMsg = authNetResult?.message || 'Transaction declined by Authorize.Net.';
+        await this.createInvoice({
+          companyId: company.id,
+          companyName: company.name,
+          planType: data.planType,
+          amount,
+          status: 'Failed',
+          dueDate: new Date(),
+          paidDate: null,
+          transactionId: authNetResult?.transactionId || `FAILED-${Date.now()}`,
+        });
+        await this.recordPaymentAttempt({
+          companyId: company.id,
+          companyName: company.name,
+          contactName: company.contactName,
+          email: company.email,
+          phone: company.phone,
+          address: (company as any).address,
+          planName,
+          planType: data.planType,
+          amount,
+          status: 'FAILED',
+          transactionId: authNetResult?.transactionId || null,
+          failureReason: errMsg,
+        }).catch(() => {});
+        throw new AppError(`Payment failed via Authorize.Net: ${errMsg}`, 400, 'PAYMENT_FAILED');
       }
-    }
 
-    if (!gatewayTxId) {
-      gatewayTxId = `AUTHNET-TX-${Date.now()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+      gatewayTxId = authNetResult.transactionId;
+      authCode = authNetResult.authorizationCode || null;
+    } else if (gatewayTxId) {
+      const verifyResult = await authorizeNetService.verifyTransaction(gatewayTxId, amount);
+      if (!verifyResult.success) {
+        await this.createInvoice({
+          companyId: company.id,
+          companyName: company.name,
+          planType: data.planType,
+          amount,
+          status: 'Failed',
+          dueDate: new Date(),
+          paidDate: null,
+          transactionId: gatewayTxId,
+        });
+        await this.recordPaymentAttempt({
+          companyId: company.id,
+          companyName: company.name,
+          contactName: company.contactName,
+          email: company.email,
+          phone: company.phone,
+          address: (company as any).address,
+          planName,
+          planType: data.planType,
+          amount,
+          status: 'FAILED',
+          transactionId: gatewayTxId,
+          failureReason: verifyResult.message,
+        }).catch(() => {});
+        throw new AppError(`Payment verification failed: ${verifyResult.message}`, 400, 'PAYMENT_FAILED');
+      }
+      authCode = verifyResult.authCode || null;
+    } else {
+      throw new AppError('Payment card details or verified Transaction ID is required.', 400, 'PAYMENT_REQUIRED');
     }
 
     const now = new Date();
@@ -1132,12 +1248,28 @@ export class SuperAdminService {
     const invoice = await this.createInvoice({
       companyId: company.id,
       companyName: company.name,
+      planType: data.planType,
       amount,
       status: 'Paid',
       dueDate: now,
       paidDate: now,
       transactionId: gatewayTxId,
     });
+
+    await this.recordPaymentAttempt({
+      companyId: company.id,
+      companyName: company.name,
+      contactName: company.contactName,
+      email: company.email,
+      phone: company.phone,
+      address: (company as any).address,
+      planName,
+      planType: data.planType,
+      amount,
+      status: 'PAID',
+      transactionId: gatewayTxId,
+      authCode,
+    }).catch(() => {});
 
     return {
       success: true,
@@ -1147,7 +1279,127 @@ export class SuperAdminService {
     };
   }
 
-  async createInvoice(data: { companyId?: string; companyName: string; amount: number; status?: string; dueDate?: string | Date; paidDate?: string | Date | null; transactionId?: string }) {
+  async resolvePlanPricing(planNameInput?: string, requestedPrice?: number, isSuperadmin?: boolean) {
+    const rawName = (planNameInput || 'Monthly Plan').trim();
+    const lower = rawName.toLowerCase();
+    const isTrial =
+      lower.includes('trial') ||
+      lower.includes('free') ||
+      (requestedPrice === 0 && !lower.includes('monthly') && !lower.includes('year') && !lower.includes('annual'));
+    const isYearly = !isTrial && (lower.includes('year') || lower.includes('annual'));
+
+    let planType: 'FREE_TRIAL' | 'MONTHLY' | 'YEARLY' = isTrial ? 'FREE_TRIAL' : isYearly ? 'YEARLY' : 'MONTHLY';
+    let price = isTrial ? 0 : isYearly ? 120 : 15;
+    let maxProperties = 999999;
+    let maxUnits = 999999;
+
+    const dbPlans = await prisma.saaSPlan.findMany().catch(() => []);
+    const matchingPlan = dbPlans.find(
+      (p) =>
+        p.name.toLowerCase().includes(lower.replace(' plan', '')) ||
+        lower.includes(p.name.toLowerCase())
+    );
+    if (matchingPlan) {
+      maxProperties = matchingPlan.maxProperties;
+      maxUnits = matchingPlan.maxUnits;
+      if (!isTrial && matchingPlan.price > 0) {
+        price = matchingPlan.price;
+      }
+    }
+
+    if (isSuperadmin && requestedPrice !== undefined && !isNaN(Number(requestedPrice)) && Number(requestedPrice) >= 0) {
+      price = Number(requestedPrice);
+    }
+
+    const now = Date.now();
+    const durationDays = isTrial ? 14 : isYearly ? 365 : 30;
+    const trialEndsAt = isTrial ? new Date(now + 14 * 24 * 60 * 60 * 1000) : null;
+    const planEndsAt = !isTrial ? new Date(now + durationDays * 24 * 60 * 60 * 1000) : null;
+
+    return {
+      planName: rawName,
+      planType,
+      price,
+      isFreeTrial: isTrial,
+      durationDays,
+      trialEndsAt,
+      planEndsAt,
+      maxProperties,
+      maxUnits,
+    };
+  }
+
+  async recordPaymentAttempt(data: {
+    paymentAttemptId?: string;
+    companyId?: string | null;
+    companyName?: string;
+    contactName?: string;
+    email: string;
+    phone?: string;
+    address?: string;
+    planName: string;
+    planType?: string;
+    amount: number;
+    status: 'INITIATED' | 'PAID' | 'FAILED' | 'CANCELLED';
+    transactionId?: string | null;
+    authCode?: string | null;
+    failureReason?: string | null;
+    paymentMethod?: string;
+  }) {
+    const envName = (process.env.AUTHORIZE_NET_ENV || 'sandbox').trim().toLowerCase();
+    const environment = envName !== 'production' && envName !== 'live' ? 'sandbox' : 'production';
+    const normalizedEmail = (data.email || '').trim().toLowerCase() || 'unknown@example.com';
+
+    if (data.paymentAttemptId) {
+      const existing = await prisma.saaSPaymentLog.findUnique({ where: { id: data.paymentAttemptId } });
+      if (existing) {
+        return prisma.saaSPaymentLog.update({
+          where: { id: existing.id },
+          data: {
+            ...(data.companyId !== undefined ? { companyId: data.companyId } : {}),
+            ...(data.companyName ? { companyName: data.companyName } : {}),
+            ...(data.contactName ? { contactName: data.contactName } : {}),
+            ...(data.phone ? { phone: data.phone } : {}),
+            ...(data.address ? { address: data.address } : {}),
+            status: data.status,
+            ...(data.transactionId !== undefined ? { transactionId: data.transactionId } : {}),
+            ...(data.authCode !== undefined ? { authCode: data.authCode } : {}),
+            ...(data.failureReason !== undefined ? { failureReason: data.failureReason } : {}),
+            ...(data.paymentMethod ? { paymentMethod: data.paymentMethod } : {}),
+          },
+        });
+      }
+    }
+
+    return prisma.saaSPaymentLog.create({
+      data: {
+        companyId: data.companyId || null,
+        companyName: data.companyName || null,
+        contactName: data.contactName || null,
+        email: normalizedEmail,
+        phone: data.phone || null,
+        address: data.address || null,
+        planName: data.planName,
+        planType: data.planType || 'MONTHLY',
+        amount: Number(data.amount) || 0,
+        status: data.status,
+        transactionId: data.transactionId || null,
+        authCode: data.authCode || null,
+        failureReason: data.failureReason || null,
+        environment,
+        paymentMethod: data.paymentMethod || 'Authorize.Net',
+      },
+    });
+  }
+
+  async getPaymentLogs() {
+    const logs = await prisma.saaSPaymentLog.findMany({
+      orderBy: { createdAt: 'desc' },
+    });
+    return logs;
+  }
+
+  async createInvoice(data: { companyId?: string; companyName: string; planType?: string; amount: number; status?: string; dueDate?: string | Date; paidDate?: string | Date | null; transactionId?: string }) {
     let companyId = data.companyId;
     if (!companyId) {
       const existing = await prisma.company.findFirst({ where: { name: data.companyName } });
@@ -1163,6 +1415,7 @@ export class SuperAdminService {
       data: {
         companyId,
         companyName: data.companyName,
+        planType: data.planType || 'MONTHLY',
         amount: parseFloat(data.amount as any),
         status: data.status || 'Paid',
         dueDate: data.dueDate ? new Date(data.dueDate) : new Date(),

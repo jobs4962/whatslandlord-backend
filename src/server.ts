@@ -91,6 +91,35 @@ async function bootstrapDb() {
       logger.warn(`restore_bin table init warning: ${e.message}`);
     });
 
+    // Ensure saas_payment_logs table exists for recording Pass/Fail/Cancelled SaaS payment history
+    await prisma.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS saas_payment_logs (
+        id VARCHAR(191) NOT NULL PRIMARY KEY,
+        companyId VARCHAR(191) NULL,
+        companyName VARCHAR(255) NULL,
+        contactName VARCHAR(255) NULL,
+        email VARCHAR(255) NOT NULL,
+        phone VARCHAR(100) NULL,
+        address VARCHAR(500) NULL,
+        planName VARCHAR(191) NOT NULL,
+        planType VARCHAR(50) NOT NULL DEFAULT 'MONTHLY',
+        amount DOUBLE NOT NULL,
+        status VARCHAR(50) NOT NULL DEFAULT 'INITIATED',
+        transactionId VARCHAR(191) NULL,
+        authCode VARCHAR(191) NULL,
+        failureReason TEXT NULL,
+        environment VARCHAR(50) NOT NULL DEFAULT 'sandbox',
+        paymentMethod VARCHAR(100) NOT NULL DEFAULT 'Authorize.Net',
+        createdAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        updatedAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+        INDEX idx_spl_email (email),
+        INDEX idx_spl_company (companyId),
+        INDEX idx_spl_status (status)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `).catch((e: any) => {
+      logger.warn(`saas_payment_logs table init warning: ${e.message}`);
+    });
+
     // Ensure conversations and chat_messages tables exist
     await prisma.$executeRawUnsafe(`
       CREATE TABLE IF NOT EXISTS conversations (

@@ -786,6 +786,32 @@ model SaaSInvoice {
   @@map("saas_invoices")
 }
 
+model SaaSPaymentLog {
+  id            String   @id @default(uuid())
+  companyId     String?
+  companyName   String?
+  contactName   String?
+  email         String
+  phone         String?
+  address       String?
+  planName      String
+  planType      String   @default("MONTHLY")
+  amount        Float
+  status        String   @default("INITIATED")
+  transactionId String?
+  authCode      String?
+  failureReason String?  @db.Text
+  environment   String   @default("sandbox")
+  paymentMethod String   @default("Authorize.Net")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([email])
+  @@index([companyId])
+  @@index([status])
+  @@map("saas_payment_logs")
+}
+
 model PlatformSetting {
   id        String   @id @default(uuid())
   key       String   @unique

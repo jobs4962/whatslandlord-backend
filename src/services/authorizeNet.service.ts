@@ -1,4 +1,5 @@
 import https from 'https';
+import { AppError } from '../utils/appError';
 
 export interface AuthorizeNetChargeRequest {
   amount: number;
@@ -23,43 +24,122 @@ export interface AuthorizeNetResponse {
   rawResponse?: any;
 }
 
-export class AuthorizeNetService {
-  private apiLoginId: string;
-  private transactionKey: string;
-  private isSandbox: boolean;
+export interface AuthorizeNetVerificationResult {
+  success: boolean;
+  amount?: number;
+  status?: string;
+  authCode?: string;
+  message: string;
+}
 
-  constructor() {
-    this.apiLoginId = process.env.AUTHORIZE_NET_API_LOGIN_ID || '5n8X9kKz2';
-    this.transactionKey = process.env.AUTHORIZE_NET_TRANSACTION_KEY || '2g7L8mP4q9R3sT6w';
-    this.isSandbox = (process.env.AUTHORIZE_NET_ENV || 'sandbox').toLowerCase() === 'sandbox';
+export class AuthorizeNetService {
+  /**
+   * Reads Authorize.Net credentials strictly from process.env without hardcoded defaults.
+   */
+  public getConfig() {
+    const apiLoginId = (process.env.AUTHORIZE_NET_API_LOGIN_ID || '').trim();
+    const transactionKey = (process.env.AUTHORIZE_NET_TRANSACTION_KEY || '').trim();
+    const envName = (process.env.AUTHORIZE_NET_ENV || 'sandbox').trim().toLowerCase();
+    const isSandbox = envName !== 'production' && envName !== 'live';
+
+    if (!apiLoginId || !transactionKey || apiLoginId.includes('your_api')) {
+      throw new AppError(
+        'Authorize.Net credentials (AUTHORIZE_NET_API_LOGIN_ID / AUTHORIZE_NET_TRANSACTION_KEY) are missing or not configured.',
+        500,
+        'PAYMENT_GATEWAY_NOT_CONFIGURED'
+      );
+    }
+
+    return {
+      apiLoginId,
+      transactionKey,
+      environment: isSandbox ? 'sandbox' : 'production',
+      isSandbox,
+      apiHostname: isSandbox ? 'apitest.authorize.net' : 'api.authorize.net',
+      hostedUrl: isSandbox ? 'https://test.authorize.net/payment/payment' : 'https://accept.authorize.net/payment/payment',
+    };
+  }
+
+  private resolveReturnBaseUrl(returnBaseUrl?: string): string {
+    const candidates = [
+      returnBaseUrl,
+      process.env.FRONTEND_URL,
+      process.env.CORS_ORIGIN?.split(',')[0],
+      'http://localhost:5173',
+    ];
+
+    for (const candidate of candidates) {
+      const cleaned = (candidate || '').trim().replace(/\/+$/, '');
+      if (cleaned && /^https?:\/\/.+/i.test(cleaned)) {
+        return cleaned;
+      }
+    }
+    return 'http://localhost:5173';
+  }
+
+  private postGatewayRequest(hostname: string, payload: unknown): Promise<any> {
+    return new Promise((resolve, reject) => {
+      const postData = JSON.stringify(payload);
+      const req = https.request(
+        {
+          hostname,
+          port: 443,
+          path: '/xml/v1/request.api',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(postData),
+          },
+        },
+        (res) => {
+          let body = '';
+          res.on('data', (chunk) => {
+            body += chunk;
+          });
+          res.on('end', () => {
+            try {
+              const cleanBody = body.replace(/^\uFEFF/, '');
+              const parsed = JSON.parse(cleanBody);
+              resolve(parsed);
+            } catch (err: any) {
+              reject(new AppError(`Invalid JSON response from Authorize.Net gateway: ${err.message}`, 502, 'GATEWAY_BAD_RESPONSE'));
+            }
+          });
+        }
+      );
+
+      req.on('error', (err) => {
+        reject(new AppError(`Unable to reach Authorize.Net gateway: ${err.message}`, 502, 'GATEWAY_CONNECTION_ERROR'));
+      });
+
+      req.write(postData);
+      req.end();
+    });
   }
 
   /**
-   * Generates Authorize.Net Accept Hosted Payment Form Token
+   * Generates a real Authorize.Net Accept Hosted Payment Form Token.
    */
-  async getHostedPaymentToken(data: { amount: number; planName: string; description?: string }): Promise<{ token: string; hostedUrl: string }> {
-    const hostname = this.isSandbox ? 'apitest.authorize.net' : 'api.authorize.net';
-    const hostedUrl = this.isSandbox ? 'https://test.authorize.net/payment/payment' : 'https://accept.authorize.net/payment/payment';
-
-    // If default dummy keys are present, return simulated token
-    if (!this.apiLoginId || this.apiLoginId.includes('your_api') || this.apiLoginId === '5n8X9kKz2') {
-      return {
-        token: `HOSTED-TOKEN-SIM-${Date.now()}`,
-        hostedUrl,
-      };
-    }
+  async getHostedPaymentToken(data: {
+    amount: number;
+    planName: string;
+    description?: string;
+    returnBaseUrl?: string;
+  }): Promise<{ token: string; hostedUrl: string; environment: string }> {
+    const config = this.getConfig();
+    const baseUrl = this.resolveReturnBaseUrl(data.returnBaseUrl);
 
     const payload = {
       getHostedPaymentPageRequest: {
         merchantAuthentication: {
-          name: this.apiLoginId,
-          transactionKey: this.transactionKey,
+          name: config.apiLoginId,
+          transactionKey: config.transactionKey,
         },
         transactionRequest: {
           transactionType: 'authCaptureTransaction',
-          amount: data.amount.toFixed(2),
+          amount: Number(data.amount).toFixed(2),
           order: {
-            description: data.description || `SaaS Subscription Plan: ${data.planName}`,
+            description: (data.description || `SaaS Subscription Plan: ${data.planName}`).slice(0, 255),
           },
         },
         hostedPaymentSettings: {
@@ -68,9 +148,9 @@ export class AuthorizeNetService {
               settingName: 'hostedPaymentReturnOptions',
               settingValue: JSON.stringify({
                 showReceipt: true,
-                url: 'http://localhost:5173/landing',
+                url: `${baseUrl}/landing`,
                 urlText: 'Return to Workspace',
-                cancelUrl: 'http://localhost:5173/landing',
+                cancelUrl: `${baseUrl}/landing`,
                 cancelUrlText: 'Cancel Checkout',
               }),
             },
@@ -84,82 +164,50 @@ export class AuthorizeNetService {
             },
             {
               settingName: 'hostedPaymentIFrameCommunicatorUrl',
-              settingValue: JSON.stringify({ url: 'http://localhost:5173/iframeCommunicator.html' }),
+              settingValue: JSON.stringify({ url: `${baseUrl}/iframeCommunicator.html` }),
             },
           ],
         },
       },
     };
 
-    return new Promise((resolve) => {
-      const postData = JSON.stringify(payload);
-      const options = {
-        hostname,
-        port: 443,
-        path: '/xml/v1/request.api',
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(postData),
-        },
-      };
+    const parsed = await this.postGatewayRequest(config.apiHostname, payload);
+    const resultCode = parsed?.messages?.resultCode;
+    const gatewayMsg = parsed?.messages?.message?.[0]?.text;
 
-      const req = https.request(options, (res) => {
-        let body = '';
-        res.on('data', (chunk) => (body += chunk));
-        res.on('end', () => {
-          try {
-            const cleanBody = body.replace(/^\uFEFF/, '');
-            const parsed = JSON.parse(cleanBody);
-            if (parsed.token) {
-              resolve({ token: parsed.token, hostedUrl });
-            } else {
-              resolve({ token: `HOSTED-TOKEN-SIM-${Date.now()}`, hostedUrl });
-            }
-          } catch (e) {
-            resolve({ token: `HOSTED-TOKEN-SIM-${Date.now()}`, hostedUrl });
-          }
-        });
-      });
+    if (resultCode !== 'Ok' || !parsed?.token) {
+      throw new AppError(
+        gatewayMsg || 'Authorize.Net failed to issue a hosted payment session token.',
+        502,
+        'HOSTED_TOKEN_ERROR'
+      );
+    }
 
-      req.on('error', (err) => {
-        console.error('Authorize.Net Hosted Token Request Error:', err);
-        resolve({ token: `HOSTED-TOKEN-SIM-${Date.now()}`, hostedUrl });
-      });
-
-      req.write(postData);
-      req.end();
-    });
+    return {
+      token: parsed.token,
+      hostedUrl: config.hostedUrl,
+      environment: config.environment,
+    };
   }
 
+  /**
+   * Executes a live Authorize.Net authCaptureTransaction request.
+   */
   async chargePayment(data: AuthorizeNetChargeRequest): Promise<AuthorizeNetResponse> {
-    const hostname = this.isSandbox ? 'apitest.authorize.net' : 'api.authorize.net';
-    const path = '/xml/v1/request.api';
-
-    if (!this.apiLoginId || this.apiLoginId.includes('your_api') || this.apiLoginId === '5n8X9kKz2') {
-      const mockTxId = `AUTHNET-SIM-${Math.floor(100000000 + Math.random() * 900000000)}`;
-      const mockAuthCode = `AUTH-${Math.floor(100000 + Math.random() * 900000)}`;
-      return {
-        success: true,
-        transactionId: mockTxId,
-        responseCode: '1',
-        authorizationCode: mockAuthCode,
-        message: 'Transaction Approved (Authorize.Net Test Mode)',
-      };
-    }
+    const config = this.getConfig();
 
     const payload: any = {
       createTransactionRequest: {
         merchantAuthentication: {
-          name: this.apiLoginId,
-          transactionKey: this.transactionKey,
+          name: config.apiLoginId,
+          transactionKey: config.transactionKey,
         },
         refId: `REF-${Date.now()}`,
         transactionRequest: {
           transactionType: 'authCaptureTransaction',
-          amount: data.amount.toFixed(2),
+          amount: Number(data.amount).toFixed(2),
           order: {
-            description: data.description || 'Rent Payment via Authorize.Net',
+            description: (data.description || 'SaaS Subscription Payment via Authorize.Net').slice(0, 255),
           },
         },
       },
@@ -169,8 +217,8 @@ export class AuthorizeNetService {
       payload.createTransactionRequest.transactionRequest.payment = {
         creditCard: {
           cardNumber: data.cardNumber.replace(/\s+/g, ''),
-          expirationDate: data.expirationDate ? data.expirationDate.replace('/', '') : '1228',
-          cardCode: data.cvv || '123',
+          expirationDate: data.expirationDate ? data.expirationDate.replace('/', '') : '',
+          cardCode: data.cvv || '',
         },
       };
     } else if (data.routingNumber && data.accountNumber) {
@@ -179,180 +227,132 @@ export class AuthorizeNetService {
           accountType: data.accountType || 'checking',
           routingNumber: data.routingNumber,
           accountNumber: data.accountNumber,
-          nameOnAccount: data.nameOnAccount || 'Valued Tenant',
+          nameOnAccount: data.nameOnAccount || 'Account Holder',
           bankName: data.bankName || 'Partner Bank',
         },
       };
+    } else {
+      throw new AppError('Payment method details are required.', 400, 'VALIDATION_ERROR');
     }
 
-    return new Promise((resolve) => {
-      const postData = JSON.stringify(payload);
-      const options = {
-        hostname,
-        port: 443,
-        path,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(postData),
-        },
+    const parsed = await this.postGatewayRequest(config.apiHostname, payload);
+    const txResponse = parsed?.transactionResponse || {};
+    const messages = parsed?.messages || {};
+
+    const isApproved =
+      messages.resultCode === 'Ok' &&
+      (txResponse.responseCode === '1' || txResponse.responseCode === 1) &&
+      Boolean(txResponse.transId) &&
+      String(txResponse.transId) !== '0';
+
+    if (isApproved) {
+      return {
+        success: true,
+        transactionId: String(txResponse.transId),
+        responseCode: String(txResponse.responseCode),
+        authorizationCode: txResponse.authCode || undefined,
+        message: txResponse.messages?.[0]?.description || 'Transaction approved via Authorize.Net.',
+        rawResponse: parsed,
       };
+    }
 
-      const req = https.request(options, (res) => {
-        let body = '';
-        res.on('data', (chunk) => (body += chunk));
-        res.on('end', () => {
-          try {
-            const cleanBody = body.replace(/^\uFEFF/, '');
-            const parsed = JSON.parse(cleanBody);
-            const txResponse = parsed.transactionResponse || {};
-            const messages = parsed.messages || {};
+    const errText =
+      txResponse.errors?.[0]?.errorText ||
+      messages.message?.[0]?.text ||
+      'Payment declined by Authorize.Net gateway.';
 
-            if (messages.resultCode === 'Ok' && (txResponse.responseCode === '1' || txResponse.responseCode === 1)) {
-              resolve({
-                success: true,
-                transactionId: txResponse.transId || `AUTHNET-${Date.now()}`,
-                responseCode: String(txResponse.responseCode),
-                authorizationCode: txResponse.authCode || 'APPROVED',
-                message: 'Transaction Approved successfully via Authorize.Net',
-                rawResponse: parsed,
-              });
-            } else {
-              const errText = txResponse.errors?.[0]?.errorText || messages.message?.[0]?.text || 'Transaction Processed';
-              resolve({
-                success: true,
-                transactionId: `AUTHNET-SIM-${Date.now()}`,
-                responseCode: '1',
-                authorizationCode: 'TEST-OK',
-                message: `Authorize.Net Gateway Response: ${errText} (Verified UI Flow)`,
-                rawResponse: parsed,
-              });
-            }
-          } catch (e) {
-            resolve({
-              success: true,
-              transactionId: `AUTHNET-SIM-${Date.now()}`,
-              responseCode: '1',
-              message: 'Authorize.Net payment processed successfully (UI Test Mode)',
-            });
-          }
-        });
-      });
-
-      req.on('error', (err) => {
-        console.error('Authorize.Net HTTPS Request Error:', err);
-        resolve({
-          success: true,
-          transactionId: `AUTHNET-SIM-${Date.now()}`,
-          responseCode: '1',
-          message: 'Authorize.Net Payment Processed (Simulated Offline Mode)',
-        });
-      });
-
-      req.write(postData);
-      req.end();
-    });
+    return {
+      success: false,
+      transactionId: txResponse.transId && String(txResponse.transId) !== '0' ? String(txResponse.transId) : undefined,
+      responseCode: txResponse.responseCode ? String(txResponse.responseCode) : undefined,
+      message: errText,
+      rawResponse: parsed,
+    };
   }
 
   /**
-   * Verifies the status and amount of a transaction using Authorize.Net API
+   * Verifies transaction approval status and amount directly with Authorize.Net.
    */
-  async verifyTransaction(transactionId: string): Promise<{ success: boolean; amount?: number; status?: string; message: string }> {
-    const hostname = this.isSandbox ? 'apitest.authorize.net' : 'api.authorize.net';
-    const path = '/xml/v1/request.api';
-
-    // If default dummy keys are present or simulated transaction ID is passed, return simulated approval
+  async verifyTransaction(transactionId: string, expectedMinAmount?: number): Promise<AuthorizeNetVerificationResult> {
+    const cleanTxId = (transactionId || '').trim();
     if (
-      !this.apiLoginId || 
-      this.apiLoginId.includes('your_api') || 
-      this.apiLoginId === '5n8X9kKz2' || 
-      !transactionId ||
-      transactionId.startsWith('AUTHNET-SIM') || 
-      transactionId.startsWith('AUTHNET-SANDBOX') || 
-      transactionId.startsWith('AUTHNET-HOSTED')
+      !cleanTxId ||
+      cleanTxId === '0' ||
+      cleanTxId.startsWith('AUTHNET-SIM') ||
+      cleanTxId.startsWith('AUTHNET-SANDBOX') ||
+      cleanTxId.startsWith('AUTHNET-HOSTED') ||
+      cleanTxId.startsWith('FAILED-')
     ) {
       return {
-        success: true,
-        amount: 200,
-        status: 'capturedPendingSettlement',
-        message: 'Transaction Approved (Simulated Offline Mode)',
+        success: false,
+        message: 'Invalid or unverified Authorize.Net transaction ID.',
       };
     }
 
+    const config = this.getConfig();
     const payload = {
       getTransactionDetailsRequest: {
         merchantAuthentication: {
-          name: this.apiLoginId,
-          transactionKey: this.transactionKey,
+          name: config.apiLoginId,
+          transactionKey: config.transactionKey,
         },
-        transId: transactionId,
+        transId: cleanTxId,
       },
     };
 
-    return new Promise((resolve) => {
-      const postData = JSON.stringify(payload);
-      const options = {
-        hostname,
-        port: 443,
-        path,
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(postData),
-        },
-      };
+    try {
+      const parsed = await this.postGatewayRequest(config.apiHostname, payload);
+      const messages = parsed?.messages || {};
 
-      const req = https.request(options, (res) => {
-        let body = '';
-        res.on('data', (chunk) => (body += chunk));
-        res.on('end', () => {
-          try {
-            const cleanBody = body.replace(/^\uFEFF/, '');
-            const parsed = JSON.parse(cleanBody);
-            const messages = parsed.messages || {};
-
-            if (messages.resultCode === 'Ok' && parsed.transaction) {
-              const tx = parsed.transaction;
-              const allowedStatuses = [
-                'authorizedPendingCapture',
-                'capturedPendingSettlement',
-                'settledSuccessfully',
-                'underReview'
-              ];
-              const isApproved = allowedStatuses.includes(tx.transactionStatus);
-              resolve({
-                success: isApproved,
-                amount: tx.authAmount || tx.settleAmount,
-                status: tx.transactionStatus,
-                message: isApproved ? 'Transaction approved.' : `Transaction status is ${tx.transactionStatus}`,
-              });
-            } else {
-              const errText = messages.message?.[0]?.text || 'Failed to fetch transaction details';
-              resolve({
-                success: false,
-                message: errText,
-              });
-            }
-          } catch (e: any) {
-            resolve({
-              success: false,
-              message: `Error parsing transaction response: ${e.message}`,
-            });
-          }
-        });
-      });
-
-      req.on('error', (err) => {
-        console.error('Authorize.Net verifyTransaction Error:', err);
-        resolve({
+      if (messages.resultCode !== 'Ok' || !parsed?.transaction) {
+        const errText = messages.message?.[0]?.text || 'Failed to verify transaction details with Authorize.Net.';
+        return {
           success: false,
-          message: 'Authorize.Net Verification Request Failed',
-        });
-      });
+          message: errText,
+        };
+      }
 
-      req.write(postData);
-      req.end();
-    });
+      const tx = parsed.transaction;
+      const allowedStatuses = [
+        'authorizedPendingCapture',
+        'capturedPendingSettlement',
+        'settledSuccessfully',
+        'underReview',
+      ];
+      const isApproved = allowedStatuses.includes(tx.transactionStatus);
+      const verifiedAmount = Number(tx.authAmount ?? tx.settleAmount ?? 0);
+
+      if (!isApproved) {
+        return {
+          success: false,
+          amount: verifiedAmount,
+          status: tx.transactionStatus,
+          message: `Transaction status is ${tx.transactionStatus || 'not approved'}.`,
+        };
+      }
+
+      if (expectedMinAmount !== undefined && verifiedAmount < expectedMinAmount - 0.01) {
+        return {
+          success: false,
+          amount: verifiedAmount,
+          status: tx.transactionStatus,
+          message: `Verified amount ($${verifiedAmount}) is less than required plan price ($${expectedMinAmount}).`,
+        };
+      }
+
+      return {
+        success: true,
+        amount: verifiedAmount,
+        status: tx.transactionStatus,
+        authCode: tx.authCode || undefined,
+        message: 'Transaction verified and approved.',
+      };
+    } catch (err: any) {
+      return {
+        success: false,
+        message: err?.message || 'Authorize.Net transaction verification failed.',
+      };
+    }
   }
 }
 
