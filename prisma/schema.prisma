@@ -688,6 +688,7 @@ model Company {
   contactName         String
   email               String               @unique
   phone               String
+  address             String?
   planName            String               @default("14-Day Free Trial")
   planType            String               @default("FREE_TRIAL") // "FREE_TRIAL", "MONTHLY", "YEARLY"
   trialEndsAt         DateTime?

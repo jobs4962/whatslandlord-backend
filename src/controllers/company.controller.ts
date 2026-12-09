@@ -42,6 +42,7 @@ export class CompanyController {
           name: company.name,
           email: company.email,
           phone: company.phone,
+          address: company.address || '',
           lateFeeGraceDays: company.lateFeeGraceDays ?? 10,
           lateFeeAmount: company.lateFeeAmount ?? 50,
           lateFeeType: company.lateFeeType || 'FLAT',
@@ -68,7 +69,7 @@ export class CompanyController {
         throw new AppError('No company associated with your account.', 400, 'BAD_REQUEST');
       }
 
-      const { lateFeeGraceDays, lateFeeAmount, lateFeeType, isLateFeeEnabled, name, phone, email } = req.body;
+      const { lateFeeGraceDays, lateFeeAmount, lateFeeType, isLateFeeEnabled, name, phone, email, address } = req.body;
 
       const updateData: any = {};
       if (lateFeeGraceDays !== undefined) updateData.lateFeeGraceDays = parseInt(lateFeeGraceDays) || 10;
@@ -78,6 +79,7 @@ export class CompanyController {
       if (name) updateData.name = name;
       if (phone) updateData.phone = phone;
       if (email) updateData.email = email;
+      if (address !== undefined) updateData.address = address;
 
       const updated = await prisma.company.update({
         where: { id: companyId },
@@ -92,6 +94,7 @@ export class CompanyController {
           name: updated.name,
           email: updated.email,
           phone: updated.phone,
+          address: updated.address || '',
           lateFeeGraceDays: updated.lateFeeGraceDays,
           lateFeeAmount: updated.lateFeeAmount,
           lateFeeType: updated.lateFeeType,

@@ -1,0 +1,519 @@
+{
+  "info": {
+    "_postman_id": "9b1e4c30-7a2e-4f10-9c33-whatslandlord-v1",
+    "name": "WhatsLandlord Backend API (Railway)",
+    "description": "Official Postman Collection v2.1 for WhatsLandlord Property Management ERP Backend (Node.js + Express + Prisma + MySQL). Import this collection, run 'Auth -> Login' first (it auto-saves accessToken & refreshToken), and test any module.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "https://whatslandlord-backend-production.up.railway.app/api/v1", "type": "string" },
+    { "key": "accessToken", "value": "", "type": "string" },
+    { "key": "refreshToken", "value": "", "type": "string" },
+    { "key": "propertyId", "value": "", "type": "string" },
+    { "key": "unitId", "value": "", "type": "string" },
+    { "key": "tenantId", "value": "", "type": "string" },
+    { "key": "ownerId", "value": "", "type": "string" },
+    { "key": "vendorId", "value": "", "type": "string" },
+    { "key": "serviceRequestId", "value": "", "type": "string" },
+    { "key": "workOrderId", "value": "", "type": "string" },
+    { "key": "conversationId", "value": "", "type": "string" }
+  ],
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      { "key": "token", "value": "{{accessToken}}", "type": "string" }
+    ]
+  },
+  "item": [
+    {
+      "name": "1. Health & Public",
+      "item": [
+        {
+          "name": "Health Check",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/health", "host": ["{{baseUrl}}"], "path": ["health"] }
+          }
+        },
+        {
+          "name": "WordPress Contact Inquiry",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Test User\",\n  \"email\": \"test@example.com\",\n  \"phone\": \"+15163308281\",\n  \"subject\": \"Integration Inquiry\",\n  \"message\": \"Testing contact inquiry endpoint\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/public/wordpress-inquiry", "host": ["{{baseUrl}}"], "path": ["public", "wordpress-inquiry"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Authentication",
+      "item": [
+        {
+          "name": "Login (Auto-saves Bearer Token)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const res = pm.response.json();",
+                  "const token = res?.data?.accessToken;",
+                  "const refresh = res?.data?.refreshToken;",
+                  "if (token) pm.collectionVariables.set('accessToken', token);",
+                  "if (refresh) pm.collectionVariables.set('refreshToken', refresh);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"INSERT_TEST_ACCOUNT_EMAIL\",\n  \"password\": \"INSERT_TEST_ACCOUNT_PASSWORD\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/auth/login", "host": ["{{baseUrl}}"], "path": ["auth", "login"] }
+          }
+        },
+        {
+          "name": "Refresh Access Token",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/auth/refresh", "host": ["{{baseUrl}}"], "path": ["auth", "refresh"] }
+          }
+        },
+        {
+          "name": "Register Company (Free Trial)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"companyName\": \"Test Property Management\",\n  \"contactName\": \"Test Manager\",\n  \"email\": \"manager@example.com\",\n  \"password\": \"Password123!\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/auth/register", "host": ["{{baseUrl}}"], "path": ["auth", "register"] }
+          }
+        },
+        {
+          "name": "Check Email Availability",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"manager@example.com\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/auth/check-email", "host": ["{{baseUrl}}"], "path": ["auth", "check-email"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Properties & Units",
+      "item": [
+        {
+          "name": "List Properties",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/properties", "host": ["{{baseUrl}}"], "path": ["properties"] }
+          }
+        },
+        {
+          "name": "Get Property by ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/properties/{{propertyId}}", "host": ["{{baseUrl}}"], "path": ["properties", "{{propertyId}}"] }
+          }
+        },
+        {
+          "name": "Create Property",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Sunset Apartments\",\n  \"type\": \"Apartment\",\n  \"status\": \"Active\",\n  \"address\": \"100 Main St, New York, NY 10001\",\n  \"city\": \"New York\",\n  \"state\": \"NY\",\n  \"country\": \"USA\",\n  \"zip\": \"10001\",\n  \"ownerId\": \"{{ownerId}}\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/properties", "host": ["{{baseUrl}}"], "path": ["properties"] }
+          }
+        },
+        {
+          "name": "Update Property",
+          "request": {
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Sunset Apartments Updated\",\n  \"status\": \"Active\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/properties/{{propertyId}}", "host": ["{{baseUrl}}"], "path": ["properties", "{{propertyId}}"] }
+          }
+        },
+        {
+          "name": "List Units",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/units", "host": ["{{baseUrl}}"], "path": ["units"] }
+          }
+        },
+        {
+          "name": "Get Unit by ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/units/{{unitId}}", "host": ["{{baseUrl}}"], "path": ["units", "{{unitId}}"] }
+          }
+        },
+        {
+          "name": "Create Unit",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"propertyId\": \"{{propertyId}}\",\n  \"unitNumber\": \"101\",\n  \"floor\": 1,\n  \"bedrooms\": 2,\n  \"bathrooms\": 1,\n  \"rentAmount\": 2000,\n  \"securityDeposit\": 2000,\n  \"status\": \"Vacant\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/units", "host": ["{{baseUrl}}"], "path": ["units"] }
+          }
+        },
+        {
+          "name": "Assign Tenant to Unit",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tenantId\": \"{{tenantId}}\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/units/{{unitId}}/assign-tenant", "host": ["{{baseUrl}}"], "path": ["units", "{{unitId}}", "assign-tenant"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Tenants & Owners",
+      "item": [
+        {
+          "name": "List Tenants",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/tenants", "host": ["{{baseUrl}}"], "path": ["tenants"] }
+          }
+        },
+        {
+          "name": "Get Tenant by ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/tenants/{{tenantId}}", "host": ["{{baseUrl}}"], "path": ["tenants", "{{tenantId}}"] }
+          }
+        },
+        {
+          "name": "Create Tenant",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"firstName\": \"Jane\",\n  \"lastName\": \"Doe\",\n  \"email\": \"jane.doe@example.com\",\n  \"phone\": \"+15125550101\",\n  \"unitId\": \"{{unitId}}\",\n  \"status\": \"Active\",\n  \"password\": \"Tenant123!\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/tenants", "host": ["{{baseUrl}}"], "path": ["tenants"] }
+          }
+        },
+        {
+          "name": "Update Tenant",
+          "request": {
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"+15125550199\",\n  \"status\": \"Active\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/tenants/{{tenantId}}", "host": ["{{baseUrl}}"], "path": ["tenants", "{{tenantId}}"] }
+          }
+        },
+        {
+          "name": "List Owners",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/owners", "host": ["{{baseUrl}}"], "path": ["owners"] }
+          }
+        },
+        {
+          "name": "Create Owner",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Anthony Rivera\",\n  \"email\": \"anthony.rivera@example.com\",\n  \"phone\": \"+12025550133\",\n  \"payoutMethod\": \"ACH/Direct Deposit\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/owners", "host": ["{{baseUrl}}"], "path": ["owners"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Maintenance Tickets (Service Requests & Work Orders)",
+      "item": [
+        {
+          "name": "List Service Requests",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/service-requests", "host": ["{{baseUrl}}"], "path": ["service-requests"] }
+          }
+        },
+        {
+          "name": "Get Service Request by ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/service-requests/{{serviceRequestId}}", "host": ["{{baseUrl}}"], "path": ["service-requests", "{{serviceRequestId}}"] }
+          }
+        },
+        {
+          "name": "Create Service Request (Note: Appliances map via category='Appliance')",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Refrigerator cooling failure\",\n  \"description\": \"Tenant reported kitchen fridge is warm\",\n  \"propertyId\": \"{{propertyId}}\",\n  \"unitId\": \"{{unitId}}\",\n  \"unitNumber\": \"101\",\n  \"tenantId\": \"{{tenantId}}\",\n  \"category\": \"Appliance\",\n  \"priority\": \"High\",\n  \"status\": \"New\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/service-requests", "host": ["{{baseUrl}}"], "path": ["service-requests"] }
+          }
+        },
+        {
+          "name": "Update Service Request",
+          "request": {
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"status\": \"In Progress\",\n  \"assignedVendorId\": \"{{vendorId}}\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/service-requests/{{serviceRequestId}}", "host": ["{{baseUrl}}"], "path": ["service-requests", "{{serviceRequestId}}"] }
+          }
+        },
+        {
+          "name": "AI Troubleshoot Suggestion",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Dishwasher not draining\",\n  \"description\": \"Water standing at bottom of appliance\",\n  \"category\": \"Appliance\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/service-requests/troubleshoot", "host": ["{{baseUrl}}"], "path": ["service-requests", "troubleshoot"] }
+          }
+        },
+        {
+          "name": "List Work Orders",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/work-orders", "host": ["{{baseUrl}}"], "path": ["work-orders"] }
+          }
+        },
+        {
+          "name": "Get Work Order by ID",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/work-orders/{{workOrderId}}", "host": ["{{baseUrl}}"], "path": ["work-orders", "{{workOrderId}}"] }
+          }
+        },
+        {
+          "name": "Create Work Order",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"propertyId\": \"{{propertyId}}\",\n  \"title\": \"Replace HVAC Filter\",\n  \"description\": \"Quarterly maintenance\",\n  \"vendorId\": \"{{vendorId}}\",\n  \"priority\": \"Normal\",\n  \"status\": \"Open\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/work-orders", "host": ["{{baseUrl}}"], "path": ["work-orders"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "6. Vendors",
+      "item": [
+        {
+          "name": "List Vendors",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/vendors", "host": ["{{baseUrl}}"], "path": ["vendors"] }
+          }
+        },
+        {
+          "name": "Create Vendor",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"companyName\": \"ProFix Appliance & HVAC\",\n  \"contactName\": \"Alex Smith\",\n  \"email\": \"alex@profix.example.com\",\n  \"phone\": \"+15125550222\",\n  \"serviceType\": \"Appliances\",\n  \"rating\": 5\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/vendors", "host": ["{{baseUrl}}"], "path": ["vendors"] }
+          }
+        },
+        {
+          "name": "Update Vendor",
+          "request": {
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"phone\": \"+15125550333\",\n  \"serviceType\": \"HVAC & Appliances\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/vendors/{{vendorId}}", "host": ["{{baseUrl}}"], "path": ["vendors", "{{vendorId}}"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "7. Leases, Invoices & Payments",
+      "item": [
+        {
+          "name": "List Leases",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/leases", "host": ["{{baseUrl}}"], "path": ["leases"] }
+          }
+        },
+        {
+          "name": "List Invoices",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/invoices", "host": ["{{baseUrl}}"], "path": ["invoices"] }
+          }
+        },
+        {
+          "name": "List Payments",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/payments", "host": ["{{baseUrl}}"], "path": ["payments"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "8. Communication, Chat, AI & Integrations",
+      "item": [
+        {
+          "name": "Get Chat Contacts",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/chat/contacts", "host": ["{{baseUrl}}"], "path": ["chat", "contacts"] }
+          }
+        },
+        {
+          "name": "List Chat Conversations",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/chat/conversations", "host": ["{{baseUrl}}"], "path": ["chat", "conversations"] }
+          }
+        },
+        {
+          "name": "Init / Get Conversation",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"participantType\": \"TENANT\",\n  \"participantId\": \"{{tenantId}}\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/chat/conversations/init", "host": ["{{baseUrl}}"], "path": ["chat", "conversations", "init"] }
+          }
+        },
+        {
+          "name": "Get Conversation Messages",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/chat/conversations/{{conversationId}}/messages", "host": ["{{baseUrl}}"], "path": ["chat", "conversations", "{{conversationId}}", "messages"] }
+          }
+        },
+        {
+          "name": "Send Chat Message",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"content\": \"Hello from API integration test\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/chat/conversations/{{conversationId}}/messages", "host": ["{{baseUrl}}"], "path": ["chat", "conversations", "{{conversationId}}", "messages"] }
+          }
+        },
+        {
+          "name": "Tenant Portal Metrics (Role: Tenant)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/portal/tenant/metrics", "host": ["{{baseUrl}}"], "path": ["portal", "tenant", "metrics"] }
+          }
+        },
+        {
+          "name": "Tenant Portal Maintenance (Role: Tenant)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/portal/tenant/maintenance", "host": ["{{baseUrl}}"], "path": ["portal", "tenant", "maintenance"] }
+          }
+        },
+        {
+          "name": "Tenant AI Concierge (Role: Tenant)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"What is my current rent and balance?\"\n}"
+            },
+            "url": { "raw": "{{baseUrl}}/portal/tenant/ai-concierge", "host": ["{{baseUrl}}"], "path": ["portal", "tenant", "ai-concierge"] }
+          }
+        },
+        {
+          "name": "List Configured Integrations",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{baseUrl}}/integrations", "host": ["{{baseUrl}}"], "path": ["integrations"] }
+          }
+        }
+      ]
+    }
+  ]
+}
+

@@ -59,6 +59,18 @@ async function bootstrapDb() {
       });
     }
 
+    const companyTableCols = [
+      'ALTER TABLE companies ADD COLUMN address VARCHAR(500) NULL;'
+    ];
+
+    for (const sql of companyTableCols) {
+      await prisma.$executeRawUnsafe(sql).catch((e: any) => {
+        if (!e.message.includes('1060') && !e.message.includes('Duplicate column')) {
+          logger.warn(`DDL execution warning: ${e.message}`);
+        }
+      });
+    }
+
     // Ensure restore_bin table exists
     await prisma.$executeRawUnsafe(`
       CREATE TABLE IF NOT EXISTS restore_bin (

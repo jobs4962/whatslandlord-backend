@@ -32,7 +32,8 @@ export class SuperAdminService {
     code?: string;
     contactName: string;
     email: string;
-    phone: string;
+    phone?: string;
+    address?: string;
     planName?: string;
     price?: number;
     password?: string;
@@ -172,7 +173,8 @@ export class SuperAdminService {
           code,
           contactName: data.contactName,
           email: data.email,
-          phone: data.phone,
+          phone: data.phone || '',
+          address: data.address?.trim() || null,
           planName: planName,
           trialEndsAt: trialEndsAt,
           maxProperties: maxProperties,
@@ -186,6 +188,8 @@ export class SuperAdminService {
         where: { id: company.id },
         data: {
           status: 'Active',
+          phone: data.phone?.trim() || company.phone,
+          address: data.address?.trim() || company.address,
           planName: planName,
           trialEndsAt: trialEndsAt,
           maxProperties: maxProperties,
@@ -240,6 +244,7 @@ export class SuperAdminService {
         data: {
           firstName,
           lastName,
+          phone: data.phone?.trim() || existingUser.phone,
           passwordHash,
           companyId: company.id,
           roleId: propertyManagerRole.id,
@@ -253,7 +258,7 @@ export class SuperAdminService {
           passwordHash,
           firstName,
           lastName,
-          phone: data.phone,
+          phone: data.phone?.trim() || null,
           roleId: propertyManagerRole.id,
           companyId: company.id,
           status: 'Active',
