@@ -98,11 +98,25 @@ export class AuthController {
       attemptId = initialLog.id;
 
       const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      const isMobile = req.body?.platform === 'mobile';
+      const rawHost = req.get('x-forwarded-host') || req.get('host') || '';
+      const rawProto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+      const backendOrigin = rawHost ? `${rawHost.includes('railway.app') ? 'https' : rawProto}://${rawHost}` : '';
+      const apiPrefix = process.env.API_PREFIX || '/api/v1';
+
+      const useBackendCommunicator = isMobile || (!process.env.FRONTEND_URL && !requestOrigin);
       const result = await authorizeNetService.getHostedPaymentToken({
         amount: pricing.price,
         planName: pricing.planName,
         description: description || `SaaS Subscription Plan: ${pricing.planName}`,
         returnBaseUrl: process.env.FRONTEND_URL || requestOrigin,
+        ...(useBackendCommunicator && backendOrigin
+          ? {
+              communicatorUrl: `${backendOrigin}${apiPrefix}/auth/iframe-communicator`,
+              returnUrl: `${backendOrigin}${apiPrefix}/auth/hosted-return?action=return`,
+              cancelUrl: `${backendOrigin}${apiPrefix}/auth/hosted-return?action=cancel`,
+            }
+          : {}),
       });
 
       return sendSuccess({
@@ -128,6 +142,94 @@ export class AuthController {
       }
       next(error);
     }
+  }
+
+  async iframeCommunicator(req: Request, res: Response) {
+    res.removeHeader('X-Frame-Options');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors *;"
+    );
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send(`<!DOCTYPE html>
+<html>
+<head>
+  <title>Authorize.Net IFrame Communicator</title>
+  <script type="text/javascript">
+    function callParentFunction(str) {
+      if (!str) return;
+      try {
+        if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+          window.ReactNativeWebView.postMessage(str);
+        }
+      } catch (err) {}
+      try {
+        if (window.parent && window.parent.parent && window.parent.parent.AuthorizeNetIFrame) {
+          window.parent.parent.AuthorizeNetIFrame.onReceiveCommunication(str);
+          return;
+        }
+      } catch (err) {}
+      try {
+        if (window.parent && window.parent.parent && window.parent.parent.postMessage) {
+          window.parent.parent.postMessage(str, "*");
+          return;
+        }
+      } catch (err) {}
+      try {
+        if (window.parent && window.parent.postMessage) {
+          window.parent.postMessage(str, "*");
+        }
+      } catch (err) {}
+    }
+
+    function receiveMessage(e) {
+      if (e && e.data) {
+        callParentFunction(e.data);
+      }
+    }
+
+    if (window.addEventListener) {
+      window.addEventListener("message", receiveMessage, false);
+      window.addEventListener("hashchange", function () {
+        if (window.location.hash && window.location.hash.length > 1) {
+          callParentFunction(window.location.hash.substring(1));
+        }
+      }, false);
+    }
+
+    if (window.location.hash && window.location.hash.length > 1) {
+      callParentFunction(window.location.hash.substring(1));
+    }
+  </script>
+</head>
+<body></body>
+</html>`);
+  }
+
+  async hostedReturn(req: Request, res: Response) {
+    res.removeHeader('X-Frame-Options');
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors *;"
+    );
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    const action = req.query?.action === 'cancel' ? 'cancel' : 'return';
+    return res.send(`<!DOCTYPE html>
+<html>
+<head><meta name="viewport" content="width=device-width, initial-scale=1.0" /></head>
+<body style="font-family: -apple-system, sans-serif; display:flex; align-items:center; justify-content:center; height:100vh; margin:0; color:#334155;">
+  <p>${action === 'cancel' ? 'Returning to registration form...' : 'Payment response received...'}</p>
+  <script>
+    if (${JSON.stringify(action)} === 'cancel') {
+      try {
+        if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage('action=cancel');
+        if (window.parent && window.parent.AuthorizeNetIFrame) window.parent.AuthorizeNetIFrame.onReceiveCommunication('action=cancel');
+        if (window.parent && window.parent.postMessage) window.parent.postMessage('action=cancel', '*');
+      } catch (e) {}
+    }
+  </script>
+</body>
+</html>`);
   }
 
   async logPaymentAttempt(req: Request, res: Response, next: NextFunction) {

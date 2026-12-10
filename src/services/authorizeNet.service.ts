@@ -125,9 +125,15 @@ export class AuthorizeNetService {
     planName: string;
     description?: string;
     returnBaseUrl?: string;
+    communicatorUrl?: string;
+    returnUrl?: string;
+    cancelUrl?: string;
   }): Promise<{ token: string; hostedUrl: string; environment: string }> {
     const config = this.getConfig();
     const baseUrl = this.resolveReturnBaseUrl(data.returnBaseUrl);
+    const resolvedReturnUrl = data.returnUrl || `${baseUrl}/landing`;
+    const resolvedCancelUrl = data.cancelUrl || `${baseUrl}/landing`;
+    const resolvedCommunicatorUrl = data.communicatorUrl || `${baseUrl}/iframeCommunicator.html`;
 
     const payload = {
       getHostedPaymentPageRequest: {
@@ -148,9 +154,9 @@ export class AuthorizeNetService {
               settingName: 'hostedPaymentReturnOptions',
               settingValue: JSON.stringify({
                 showReceipt: true,
-                url: `${baseUrl}/landing`,
+                url: resolvedReturnUrl,
                 urlText: 'Return to Workspace',
-                cancelUrl: `${baseUrl}/landing`,
+                cancelUrl: resolvedCancelUrl,
                 cancelUrlText: 'Cancel Checkout',
               }),
             },
@@ -164,7 +170,7 @@ export class AuthorizeNetService {
             },
             {
               settingName: 'hostedPaymentIFrameCommunicatorUrl',
-              settingValue: JSON.stringify({ url: `${baseUrl}/iframeCommunicator.html` }),
+              settingValue: JSON.stringify({ url: resolvedCommunicatorUrl }),
             },
           ],
         },
