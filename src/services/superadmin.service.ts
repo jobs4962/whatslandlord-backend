@@ -477,29 +477,51 @@ export class SuperAdminService {
       // k. Users, Staff, Vendors
       await tx.staffProfile.deleteMany({ where: { companyId: id } });
       await tx.vendor.deleteMany({ where: { companyId: id } });
-      await tx.companyUser.deleteMany({ where: { companyId: id } });
+      await tx.companyUser.deleteMany({
+        where: { companyId: id, role: { not: 'Super Admin' } },
+      });
 
       if (companyEmail) {
-        await tx.companyUser.deleteMany({ where: { email: companyEmail } });
+        await tx.companyUser.deleteMany({
+          where: { email: companyEmail, role: { not: 'Super Admin' } },
+        });
       }
 
-      // Nullify userId reference on audit logs before deleting users
-      const companyUsers = await tx.user.findMany({ where: { companyId: id }, select: { id: true } });
+      // Never delete Super Admin accounts even if accidentally linked to a company; detach instead
+      await tx.user.updateMany({
+        where: { companyId: id, role: { name: 'Super Admin' } },
+        data: { companyId: null },
+      });
+
+      // Nullify userId reference on audit logs before deleting non-Super-Admin users
+      const companyUsers = await tx.user.findMany({
+        where: { companyId: id, role: { name: { not: 'Super Admin' } } },
+        select: { id: true },
+      });
       let userIds = companyUsers.map(u => u.id);
 
       if (companyEmail) {
-        const usersByEmail = await tx.user.findMany({ where: { email: companyEmail }, select: { id: true } });
+        const usersByEmail = await tx.user.findMany({
+          where: { email: companyEmail, role: { name: { not: 'Super Admin' } } },
+          select: { id: true },
+        });
         const emailUserIds = usersByEmail.map(u => u.id);
         userIds = Array.from(new Set([...userIds, ...emailUserIds]));
       }
 
-      await tx.auditLog.updateMany({
-        where: { userId: { in: userIds } },
-        data: { userId: null }
+      if (userIds.length > 0) {
+        await tx.auditLog.updateMany({
+          where: { userId: { in: userIds } },
+          data: { userId: null }
+        });
+      }
+      await tx.user.deleteMany({
+        where: { companyId: id, role: { name: { not: 'Super Admin' } } },
       });
-      await tx.user.deleteMany({ where: { companyId: id } });
       if (companyEmail) {
-        await tx.user.deleteMany({ where: { email: companyEmail } });
+        await tx.user.deleteMany({
+          where: { email: companyEmail, role: { name: { not: 'Super Admin' } } },
+        });
       }
 
       // l. Finally, delete the company record itself
