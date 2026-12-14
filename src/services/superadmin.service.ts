@@ -345,9 +345,37 @@ export class SuperAdminService {
   }
 
   async updateCompany(id: string, data: any) {
+    // Explicitly block email/password edits here so Company email never drifts from login User email
+    const updatePayload: any = {};
+    if (typeof data.name === 'string') updatePayload.name = data.name.trim();
+    if (typeof data.code === 'string') updatePayload.code = data.code.trim().toUpperCase();
+    if (typeof data.contactName === 'string') updatePayload.contactName = data.contactName.trim();
+    if (typeof data.phone === 'string') updatePayload.phone = data.phone.trim();
+    if (typeof data.address === 'string') updatePayload.address = data.address.trim() || null;
+    if (typeof data.planName === 'string') {
+      const trimmedPlan = data.planName.trim();
+      updatePayload.planName = trimmedPlan;
+      if (!data.planType) {
+        const lower = trimmedPlan.toLowerCase();
+        updatePayload.planType =
+          lower.includes('trial') || lower.includes('free')
+            ? 'FREE_TRIAL'
+            : lower.includes('year') || lower.includes('annual')
+            ? 'YEARLY'
+            : 'MONTHLY';
+      }
+    }
+    if (typeof data.planType === 'string') updatePayload.planType = data.planType;
+    if (typeof data.status === 'string') updatePayload.status = data.status;
+    if (typeof data.maxProperties === 'number') updatePayload.maxProperties = data.maxProperties;
+    if (typeof data.maxUnits === 'number') updatePayload.maxUnits = data.maxUnits;
+    if (data.trialEndsAt !== undefined) updatePayload.trialEndsAt = data.trialEndsAt;
+    if (data.planEndsAt !== undefined) updatePayload.planEndsAt = data.planEndsAt;
+    if (data.graceEndsAt !== undefined) updatePayload.graceEndsAt = data.graceEndsAt;
+
     const updated = await prisma.company.update({
       where: { id },
-      data,
+      data: updatePayload,
     });
 
     if (data.status) {
