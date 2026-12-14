@@ -12,6 +12,16 @@ export class SuperAdminService {
       include: {
         users: true,
         invoices: true,
+        _count: {
+          select: {
+            properties: true,
+            tenants: true,
+            owners: true,
+            users: true,
+            portalUsers: true,
+            invoices: true,
+          },
+        },
       },
       orderBy: { createdAt: 'desc' },
     });
@@ -23,6 +33,16 @@ export class SuperAdminService {
       include: {
         users: true,
         invoices: true,
+        _count: {
+          select: {
+            properties: true,
+            tenants: true,
+            owners: true,
+            users: true,
+            portalUsers: true,
+            invoices: true,
+          },
+        },
       },
     });
   }
