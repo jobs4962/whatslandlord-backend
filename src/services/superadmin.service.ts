@@ -1435,28 +1435,127 @@ export class SuperAdminService {
     });
   }
 
-  // Super Admin Stats Aggregation
+  // Super Admin Stats Aggregation (100% real DB metrics, zero hardcoded fallbacks)
   async getStats() {
-    const totalCompanies = await prisma.company.count();
-    const activeCompanies = await prisma.company.count({ where: { status: 'Active' } });
-    const totalUsers = await prisma.companyUser.count();
-    const totalPlans = await prisma.saaSPlan.count();
-    const totalInvoices = await prisma.saaSInvoice.count();
+    const [companies, companyUsers, totalPlans, paidInvoices] = await Promise.all([
+      prisma.company.findMany({
+        select: { id: true, status: true, planName: true, planType: true, createdAt: true },
+      }),
+      prisma.companyUser.findMany({
+        select: { id: true, status: true, createdAt: true },
+      }),
+      prisma.saaSPlan.count(),
+      prisma.saaSInvoice.findMany({
+        where: { status: 'Paid' },
+        select: { amount: true, paidDate: true, createdAt: true },
+      }),
+    ]);
 
-    const invoiceSum = await prisma.saaSInvoice.aggregate({
-      _sum: { amount: true },
-    });
+    const totalCompanies = companies.length;
+    const activeCompanies = companies.filter((c) => c.status === 'Active').length;
+    const totalUsers = companyUsers.length;
+    const activeUsers = companyUsers.filter((u) => u.status === 'Active').length;
+    const totalInvoices = paidInvoices.length;
+
+    const now = new Date();
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+
+    const newCompaniesThisMonth = companies.filter((c) => new Date(c.createdAt) >= startOfMonth).length;
+    const newUsersThisWeek = companyUsers.filter((u) => new Date(u.createdAt) >= sevenDaysAgo).length;
+
+    const totalArr = paidInvoices.reduce((sum, inv) => sum + (Number(inv.amount) || 0), 0);
+
+    // Build last 6 calendar months buckets for real Revenue & Signup Growth charts
+    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const monthBuckets: { year: number; month: number; label: string; revenue: number; companies: number; users: number }[] = [];
+    for (let offset = 5; offset >= 0; offset--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - offset, 1);
+      monthBuckets.push({
+        year: d.getFullYear(),
+        month: d.getMonth(),
+        label: monthNames[d.getMonth()],
+        revenue: 0,
+        companies: 0,
+        users: 0,
+      });
+    }
+
+    for (const inv of paidInvoices) {
+      const dt = new Date(inv.paidDate || inv.createdAt);
+      const bucket = monthBuckets.find((b) => b.year === dt.getFullYear() && b.month === dt.getMonth());
+      if (bucket) {
+        bucket.revenue += Number(inv.amount) || 0;
+      }
+    }
+
+    for (const c of companies) {
+      const dt = new Date(c.createdAt);
+      const bucket = monthBuckets.find((b) => b.year === dt.getFullYear() && b.month === dt.getMonth());
+      if (bucket) {
+        bucket.companies += 1;
+      }
+    }
+
+    for (const u of companyUsers) {
+      const dt = new Date(u.createdAt);
+      const bucket = monthBuckets.find((b) => b.year === dt.getFullYear() && b.month === dt.getMonth());
+      if (bucket) {
+        bucket.users += 1;
+      }
+    }
+
+    const prevMonthRev = monthBuckets[monthBuckets.length - 2]?.revenue || 0;
+    const currMonthRev = monthBuckets[monthBuckets.length - 1]?.revenue || 0;
+    let monthlyGrowth = '0%';
+    if (prevMonthRev > 0) {
+      const pct = ((currMonthRev - prevMonthRev) / prevMonthRev) * 100;
+      monthlyGrowth = `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
+    } else if (currMonthRev > 0) {
+      monthlyGrowth = '+100%';
+    }
+
+    const retentionRate =
+      totalCompanies > 0 ? `${Math.round((activeCompanies / totalCompanies) * 100)}%` : '0%';
+
+    // Real subscription plan distribution across companies
+    let freeTrialCount = 0;
+    let monthlyPlanCount = 0;
+    let yearlyPlanCount = 0;
+    for (const c of companies) {
+      const pName = (c.planName || '').toLowerCase();
+      const pType = (c.planType || '').toUpperCase();
+      if (pType === 'FREE_TRIAL' || pName.includes('trial') || pName.includes('free')) {
+        freeTrialCount++;
+      } else if (pType === 'YEARLY' || pName.includes('year') || pName.includes('annual')) {
+        yearlyPlanCount++;
+      } else {
+        monthlyPlanCount++;
+      }
+    }
+
+    const planDistribution = [
+      { name: '14-Day Free Trial', value: freeTrialCount },
+      { name: 'Monthly Plan', value: monthlyPlanCount },
+      { name: 'Yearly Plan', value: yearlyPlanCount },
+    ].filter((item) => item.value > 0);
 
     return {
       totalCompanies,
       activeCompanies,
       totalUsers,
+      activeUsers,
       totalPlans,
       totalInvoices,
-      totalArr: invoiceSum._sum.amount || 149700,
-      monthlyGrowth: '12.4%',
+      totalArr,
+      newCompaniesThisMonth,
+      newUsersThisWeek,
+      monthlyGrowth,
+      retentionRate,
       activeSubscriptions: activeCompanies,
-      storageUsed: '48.5 GB',
+      planDistribution,
+      revenueSeries: monthBuckets.map((b) => ({ name: b.label, revenue: b.revenue })),
+      growthSeries: monthBuckets.map((b) => ({ name: b.label, companies: b.companies, users: b.users })),
     };
   }
 
