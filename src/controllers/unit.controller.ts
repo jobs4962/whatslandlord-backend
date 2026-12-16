@@ -7,6 +7,7 @@ import { AppError } from '../utils/appError';
 import { getSoftDeletedSets } from '../utils/restoreBinFilter';
 import { purgeUnitPermanently } from '../utils/permanentDeleteHelper';
 import { emailService } from '../services/email.service';
+import { assertUnitLimit } from '../utils/companyLimits';
 import {
   getNewYorkDate,
   parseDateUTC,
@@ -14,6 +15,17 @@ import {
 } from '../services/billingAutomation.service';
 
 export class UnitController {
+  async checkLimit(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      const companyId = req.user?.companyId;
+      const count = Math.max(1, Number(req.body?.count) || 1);
+      const result = await assertUnitLimit(companyId, count);
+      return sendSuccess({ res, data: { allowed: true, count, ...result } });
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
       const companyId = req.user?.companyId;
@@ -109,20 +121,7 @@ export class UnitController {
       const companyId = req.user?.companyId;
 
       if (companyId) {
-        const company = await prisma.company.findUnique({ where: { id: companyId } });
-        if (company) {
-          const totalUnitsCount = await prisma.unit.count({
-            where: { property: { companyId } },
-          });
-          const maxUnitsLimit = company.maxUnits || 500;
-          if (totalUnitsCount >= maxUnitsLimit) {
-            throw new AppError(
-              `Unit creation limit reached! Your plan (${company.planName}) permits up to ${maxUnitsLimit} units. Please upgrade your subscription plan.`,
-              403,
-              'PLAN_LIMIT_EXCEEDED'
-            );
-          }
-        }
+        await assertUnitLimit(companyId, 1);
       }
 
       let targetPropertyId = propertyId;
@@ -376,20 +375,7 @@ export class UnitController {
 
       // Plan limit verification
       if (companyId) {
-        const company = await prisma.company.findUnique({ where: { id: companyId } });
-        if (company) {
-          const totalUnitsCount = await prisma.unit.count({
-            where: { property: { companyId } },
-          });
-          const maxUnitsLimit = company.maxUnits || 500;
-          if (totalUnitsCount + units.length > maxUnitsLimit) {
-            throw new AppError(
-              `Import exceeds your plan limit! Your plan allows up to ${maxUnitsLimit} units. Current: ${totalUnitsCount}, Attempting to import: ${units.length}.`,
-              403,
-              'PLAN_LIMIT_EXCEEDED'
-            );
-          }
-        }
+        await assertUnitLimit(companyId, units.length);
       }
 
       // Fetch all accessible properties
@@ -1027,20 +1013,7 @@ export class UnitController {
       }
 
       if (companyId) {
-        const company = await prisma.company.findUnique({ where: { id: companyId } });
-        if (company) {
-          const totalUnitsCount = await prisma.unit.count({
-            where: { property: { companyId } },
-          });
-          const maxUnitsLimit = company.maxUnits || 500;
-          if (totalUnitsCount >= maxUnitsLimit) {
-            throw new AppError(
-              `Unit creation limit reached! Your plan (${company.planName}) permits up to ${maxUnitsLimit} units. Please upgrade your subscription plan.`,
-              403,
-              'PLAN_LIMIT_EXCEEDED'
-            );
-          }
-        }
+        await assertUnitLimit(companyId, 1);
       }
 
       let targetPropertyId = unit.propertyId;

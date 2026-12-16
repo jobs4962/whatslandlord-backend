@@ -5,6 +5,7 @@ import { getManagerCompanyId } from '../utils/companyHelper';
 import { encrypt } from '../utils/crypto';
 import { getSoftDeletedSets, SoftDeletedSets } from '../utils/restoreBinFilter';
 import { purgePropertyPermanently } from '../utils/permanentDeleteHelper';
+import { assertPropertyLimit } from '../utils/companyLimits';
 
 export class PropertyService {
   private formatPropertyResponse(p: any, softDeleted: SoftDeletedSets) {
@@ -132,21 +133,8 @@ export class PropertyService {
   async createProperty(data: any, file?: any) {
     const companyId = await getManagerCompanyId(undefined, data.companyId);
 
-    if (companyId) {
-      const company = await prisma.company.findUnique({ where: { id: companyId } });
-      if (company) {
-        const currentCount = await prisma.property.count({
-          where: { companyId, status: { notIn: ['Inactive', 'Deleted'] } },
-        });
-        const maxLimit = company.maxProperties || 50;
-        if (currentCount >= maxLimit) {
-          throw new AppError(
-            `Property creation limit reached! Your plan (${company.planName}) permits up to ${maxLimit} properties. Please upgrade your subscription plan.`,
-            403,
-            'PLAN_LIMIT_EXCEEDED'
-          );
-        }
-      }
+    if (companyId && data.status !== 'Inactive' && data.status !== 'Deleted') {
+      await assertPropertyLimit(companyId, 1);
     }
 
     let ownerId = data.ownerId;
@@ -301,20 +289,7 @@ export class PropertyService {
     const resolvedCompanyId = await getManagerCompanyId(undefined, companyId);
 
     if (resolvedCompanyId) {
-      const company = await prisma.company.findUnique({ where: { id: resolvedCompanyId } });
-      if (company) {
-        const currentCount = await prisma.property.count({
-          where: { companyId: resolvedCompanyId, status: { notIn: ['Inactive', 'Deleted'] } },
-        });
-        const maxLimit = company.maxProperties || 50;
-        if (currentCount + propertiesList.length > maxLimit) {
-          throw new AppError(
-            `Import exceeds your plan limit! Your plan allows up to ${maxLimit} properties. Current: ${currentCount}, Attempting to import: ${propertiesList.length}. Please upgrade your plan or reduce the import list.`,
-            403,
-            'PLAN_LIMIT_EXCEEDED'
-          );
-        }
-      }
+      await assertPropertyLimit(resolvedCompanyId, propertiesList.length);
     }
 
     let companyName = '';
@@ -534,6 +509,13 @@ export class PropertyService {
       } catch (e) {
         console.error('Failed to encrypt property payment token', e);
       }
+    }
+
+    const nextStatus = data.status !== undefined ? data.status : prop.status;
+    const wasExcluded = prop.status === 'Inactive' || prop.status === 'Deleted';
+    const willBeCounted = nextStatus !== 'Inactive' && nextStatus !== 'Deleted';
+    if (wasExcluded && willBeCounted) {
+      await assertPropertyLimit(prop.companyId || companyId || undefined, 1);
     }
 
     const updatedProp = await prisma.property.update({

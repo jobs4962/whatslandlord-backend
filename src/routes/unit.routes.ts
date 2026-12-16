@@ -5,6 +5,7 @@ import { createUnitSchema, updateUnitSchema } from '../validations/unit.validati
 
 const router = Router();
 
+router.post('/check-limit', (req, res, next) => unitController.checkLimit(req, res, next));
 router.post('/bulk-import', (req, res, next) => unitController.bulkImport(req, res, next));
 router.post('/create-occupied', (req, res, next) => unitController.createOccupied(req, res, next));
 router.get('/', (req, res, next) => unitController.getAll(req, res, next));

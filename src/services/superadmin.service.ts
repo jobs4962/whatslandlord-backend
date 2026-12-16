@@ -4,6 +4,13 @@ import prisma from '../config/database';
 import { getManagerCompanyId } from '../utils/companyHelper';
 import { authorizeNetService } from './authorizeNet.service';
 import { AppError } from '../utils/appError';
+import {
+  countCompanyActiveUnits,
+  getCompanyUsageSummary,
+  isTier4PlanName,
+  roundCents,
+} from '../utils/companyLimits';
+import { syncCompanyPendingOverageInvoice } from './tier4Billing.service';
 
 export class SuperAdminService {
   // Companies Directory
@@ -55,6 +62,8 @@ export class SuperAdminService {
     phone?: string;
     address?: string;
     planName?: string;
+    planType?: string;
+    billingCycle?: string;
     price?: number;
     password?: string;
     cardNumber?: string;
@@ -133,8 +142,14 @@ export class SuperAdminService {
       counter++;
     }
 
-    const pricing = await this.resolvePlanPricing(data.planName, data.price, data.isSuperadmin);
+    const pricing = await this.resolvePlanPricing(
+      data.planName,
+      data.price,
+      data.isSuperadmin,
+      data.billingCycle || data.planType
+    );
     const { planName, planType, isFreeTrial, trialEndsAt, planEndsAt, maxProperties, maxUnits } = pricing;
+    const isTier4 = isTier4PlanName(planName) || (pricing.overagePricePerUnit || 0) > 0;
     let planPrice = pricing.price;
 
     // 1. Process & Verify Subscription Payment via Authorize.Net Gateway
@@ -205,6 +220,8 @@ export class SuperAdminService {
           planType: planType,
           trialEndsAt: trialEndsAt,
           planEndsAt: planEndsAt,
+          graceEndsAt: !isFreeTrial && planEndsAt ? new Date(planEndsAt.getTime() + 7 * 24 * 60 * 60 * 1000) : null,
+          overageAnchorDate: isTier4 ? new Date() : null,
           maxProperties: maxProperties,
           maxUnits: maxUnits,
           storageUsed: '1.2 GB',
@@ -222,6 +239,8 @@ export class SuperAdminService {
           planType: planType,
           trialEndsAt: trialEndsAt,
           planEndsAt: planEndsAt,
+          graceEndsAt: !isFreeTrial && planEndsAt ? new Date(planEndsAt.getTime() + 7 * 24 * 60 * 60 * 1000) : null,
+          overageAnchorDate: isTier4 ? new Date() : null,
           maxProperties: maxProperties,
           maxUnits: maxUnits,
         } as any,
@@ -1022,37 +1041,68 @@ export class SuperAdminService {
   async getPlans() {
     const planDefaults = [
       {
-        name: '14-Day Free Trial',
+        name: 'Free Trial',
         price: 0,
+        yearlyPrice: 0,
+        overagePricePerUnit: 0,
         billingCycle: '14 Days Free',
-        maxProperties: 999999,
-        maxUnits: 999999,
-        features: 'PROPERTY MANAGEMENT, TENANT MANAGEMENT, RENT & PAYMENTS, MAINTENANCE MANAGEMENT, VENDOR MANAGEMENT, COMMUNICATION, PAYMENTS MADE EASY',
+        maxProperties: 10,
+        maxUnits: 10,
+        features:
+          'Up to 10 Properties, Up to 10 Units, Access to All Features, No Credit Card Needed, Property & Back Office Management, Tenant & Lease Management, Rent & Payment Tracking, Maintenance Management, Tenant Screening, Vendor Management, Reports & Financial Insights, Communication Tools, Inspection Management, File Storage',
       },
       {
-        name: 'Monthly Plan',
+        name: 'Tier 1',
         price: 15,
-        billingCycle: 'Monthly',
-        maxProperties: 999999,
-        maxUnits: 999999,
-        features: 'PROPERTY MANAGEMENT, TENANT MANAGEMENT, RENT & PAYMENTS, MAINTENANCE MANAGEMENT, VENDOR MANAGEMENT, COMMUNICATION, PAYMENTS MADE EASY',
+        yearlyPrice: 120,
+        overagePricePerUnit: 0,
+        billingCycle: 'Monthly / Annual',
+        maxProperties: 10,
+        maxUnits: 10,
+        features:
+          'Up to 10 Properties, Up to 10 Units, Property & Back Office Management, Tenant & Lease Management, Rent & Payment Tracking, Maintenance Management, Tenant Screening, Vendor Management, Phone SMS Email & WhatsApp Communication, Reports & Financial Insights, Inspection Management, File Storage',
       },
       {
-        name: 'Yearly Plan',
-        price: 120,
-        billingCycle: 'Annual',
+        name: 'Tier 2',
+        price: 25,
+        yearlyPrice: 180,
+        overagePricePerUnit: 0,
+        billingCycle: 'Monthly / Annual',
+        maxProperties: 50,
+        maxUnits: 50,
+        features:
+          'Up to 50 Properties, Up to 50 Units, Everything in Tier 1, Advanced Property & Back Office Management, Complete Tenant & Lease Management, Rent Roll Reports & Tenant Ledger, Outstanding Dues & Late-Fee Tracking, Court-Ready Reports, Advanced Financial Insights, Maintenance & Work Order Management, Vendor Scheduling & Payment Tracking',
+      },
+      {
+        name: 'Tier 3',
+        price: 50,
+        yearlyPrice: 360,
+        overagePricePerUnit: 0,
+        billingCycle: 'Monthly / Annual',
+        maxProperties: 100,
+        maxUnits: 100,
+        features:
+          'Up to 100 Properties, Up to 100 Units, Everything in Tier 1 & Tier 2, Complete Property & Portfolio Management, Advanced Financial Reporting & Insights, Complete Rent & Payment Management, Detailed Tenant Ledger & Payment Tracking, Court-Ready Financial Reports, Work Order Scheduling & Cost Tracking, Tenant Screening & Inspection Management, Complete Communication & Lease Document Management',
+      },
+      {
+        name: 'Tier 4',
+        price: 75,
+        yearlyPrice: 600,
+        overagePricePerUnit: 0.5,
+        billingCycle: 'Monthly / Annual',
         maxProperties: 999999,
-        maxUnits: 999999,
-        features: 'PROPERTY MANAGEMENT, TENANT MANAGEMENT, RENT & PAYMENTS, MAINTENANCE MANAGEMENT, VENDOR MANAGEMENT, COMMUNICATION, PAYMENTS MADE EASY',
+        maxUnits: 100,
+        features:
+          'Unlimited Properties, 100 Units Included (+$0.50/mo per unit above 100), Monthly $75 base or Yearly $50/mo ($600/yr + monthly overage), Everything in Tier 1-3, Priority Enterprise Portfolio Scale',
       },
     ];
 
     try {
-      // Purge any old legacy plan names like Starter, Professional, Enterprise
+      // Remove legacy placeholder names once so new 5-tier structure stays clean while preserving custom SuperAdmin plans
       await prisma.saaSPlan.deleteMany({
         where: {
           name: {
-            notIn: ['14-Day Free Trial', 'Monthly Plan', 'Yearly Plan'],
+            in: ['14-Day Free Trial', 'Monthly Plan', 'Yearly Plan'],
           },
         },
       }).catch(() => {});
@@ -1060,16 +1110,13 @@ export class SuperAdminService {
       for (const def of planDefaults) {
         const existing = await prisma.saaSPlan.findUnique({ where: { name: def.name } }).catch(() => null);
         if (!existing) {
-          await prisma.saaSPlan.create({ data: def }).catch(() => {});
-        } else if (existing.price !== def.price || existing.features !== def.features || existing.billingCycle !== def.billingCycle) {
-          await prisma.saaSPlan.update({
+          await (prisma.saaSPlan.create as any)({ data: def }).catch(() => {});
+        } else if ((existing as any).yearlyPrice === null || (existing as any).overagePricePerUnit === null) {
+          await (prisma.saaSPlan.update as any)({
             where: { name: def.name },
             data: {
-              price: def.price,
-              billingCycle: def.billingCycle,
-              maxProperties: 999999,
-              maxUnits: 999999,
-              features: def.features,
+              yearlyPrice: (existing as any).yearlyPrice ?? def.yearlyPrice,
+              overagePricePerUnit: (existing as any).overagePricePerUnit ?? def.overagePricePerUnit,
             },
           }).catch(() => {});
         }
@@ -1082,28 +1129,53 @@ export class SuperAdminService {
     }
   }
 
-  async createPlan(data: { name: string; price: number; billingCycle?: string; maxProperties?: number; maxUnits?: number; features?: string }) {
-    return prisma.saaSPlan.create({
+  async createPlan(data: {
+    name: string;
+    price: number;
+    yearlyPrice?: number;
+    overagePricePerUnit?: number;
+    billingCycle?: string;
+    maxProperties?: number;
+    maxUnits?: number;
+    features?: string;
+  }) {
+    return (prisma.saaSPlan.create as any)({
       data: {
         name: data.name,
-        price: parseFloat(data.price as any),
-        billingCycle: data.billingCycle || 'Monthly',
-        maxProperties: data.maxProperties || 999999,
-        maxUnits: data.maxUnits || 999999,
-        features: data.features || 'Unlimited Users, Advanced Analytics, Automated Workflows',
+        price: parseFloat(data.price as any) || 0,
+        yearlyPrice:
+          data.yearlyPrice !== undefined && data.yearlyPrice !== null && String(data.yearlyPrice) !== ''
+            ? parseFloat(data.yearlyPrice as any)
+            : Math.round((parseFloat(data.price as any) || 0) * 12 * 100) / 100,
+        overagePricePerUnit:
+          data.overagePricePerUnit !== undefined && data.overagePricePerUnit !== null && String(data.overagePricePerUnit) !== ''
+            ? parseFloat(data.overagePricePerUnit as any)
+            : 0,
+        billingCycle: data.billingCycle || 'Monthly / Annual',
+        maxProperties: data.maxProperties !== undefined ? parseInt(data.maxProperties as any, 10) : 999999,
+        maxUnits: data.maxUnits !== undefined ? parseInt(data.maxUnits as any, 10) : 999999,
+        features: data.features || 'Property & Back Office Management, Tenant & Lease Management',
       },
     });
   }
 
   async updatePlan(id: string, data: any) {
-    return prisma.saaSPlan.update({
+    return (prisma.saaSPlan.update as any)({
       where: { id },
       data: {
         name: data.name,
         price: data.price !== undefined ? parseFloat(data.price as any) : undefined,
+        yearlyPrice:
+          data.yearlyPrice !== undefined && data.yearlyPrice !== ''
+            ? parseFloat(data.yearlyPrice as any)
+            : undefined,
+        overagePricePerUnit:
+          data.overagePricePerUnit !== undefined && data.overagePricePerUnit !== ''
+            ? parseFloat(data.overagePricePerUnit as any)
+            : undefined,
         billingCycle: data.billingCycle,
-        maxProperties: data.maxProperties !== undefined ? parseInt(data.maxProperties as any) : undefined,
-        maxUnits: data.maxUnits !== undefined ? parseInt(data.maxUnits as any) : undefined,
+        maxProperties: data.maxProperties !== undefined ? parseInt(data.maxProperties as any, 10) : undefined,
+        maxUnits: data.maxUnits !== undefined ? parseInt(data.maxUnits as any, 10) : undefined,
         features: data.features,
       },
     });
@@ -1151,15 +1223,38 @@ export class SuperAdminService {
     };
   }
 
-  async processSubscriptionPayment(data: { companyId: string; planType: 'MONTHLY' | 'YEARLY'; cardNumber?: string; cardExpiry?: string; cardCvv?: string; cardName?: string; transactionId?: string }) {
+  async processSubscriptionPayment(data: {
+    companyId: string;
+    planName?: string;
+    planType: 'MONTHLY' | 'YEARLY';
+    cardNumber?: string;
+    cardExpiry?: string;
+    cardCvv?: string;
+    cardName?: string;
+    transactionId?: string;
+  }) {
     const company = await prisma.company.findUnique({ where: { id: data.companyId } });
     if (!company) {
       throw new AppError('Company not found.', 404, 'NOT_FOUND');
     }
 
-    const isYearly = data.planType === 'YEARLY';
-    const amount = isYearly ? 120 : 15;
-    const planName = isYearly ? 'Yearly Plan ($10/mo = $120/yr)' : 'Monthly Plan ($15/mo)';
+    const requestedPlanName =
+      data.planName ||
+      (company.planName && !company.planName.toLowerCase().includes('trial') && !company.planName.toLowerCase().includes('free')
+        ? company.planName
+        : 'Tier 1');
+    const pricing = await this.resolvePlanPricing(requestedPlanName, undefined, false, data.planType);
+    const isYearly = pricing.planType === 'YEARLY';
+    let amount = pricing.price;
+    const planName = pricing.planName;
+    const isTier4 = isTier4PlanName(planName) || (pricing.overagePricePerUnit || 0) > 0;
+    if (isTier4 && !isYearly) {
+      const activeUnits = await countCompanyActiveUnits(company.id);
+      const included = pricing.maxUnits < 999999 ? pricing.maxUnits : 100;
+      const extraUnits = Math.max(0, activeUnits - included);
+      const rate = pricing.overagePricePerUnit || 0.5;
+      amount = roundCents(amount + extraUnits * rate);
+    }
     let gatewayTxId = (data.transactionId || '').trim();
     let authCode: string | null = null;
 
@@ -1305,12 +1400,14 @@ export class SuperAdminService {
       where: { id: company.id },
       data: {
         planName,
-        planType: data.planType,
+        planType: pricing.planType,
+        trialEndsAt: null,
         planEndsAt,
         graceEndsAt,
+        overageAnchorDate: isTier4 ? new Date() : null,
         status: 'Active',
-        maxProperties: 999999,
-        maxUnits: 999999,
+        maxProperties: pricing.maxProperties,
+        maxUnits: pricing.maxUnits,
       } as any,
     });
 
@@ -1349,32 +1446,53 @@ export class SuperAdminService {
     };
   }
 
-  async resolvePlanPricing(planNameInput?: string, requestedPrice?: number, isSuperadmin?: boolean) {
-    const rawName = (planNameInput || 'Monthly Plan').trim();
+  async resolvePlanPricing(
+    planNameInput?: string,
+    requestedPrice?: number,
+    isSuperadmin?: boolean,
+    billingCycleInput?: string
+  ) {
+    const rawName = (planNameInput || 'Tier 1').trim();
     const lower = rawName.toLowerCase();
+    const cycleUpper = String(billingCycleInput || '').trim().toUpperCase();
+
+    const dbPlans = await this.getPlans().catch(() => []);
+    const matchingPlan: any =
+      dbPlans.find((p: any) => p.name.trim().toLowerCase() === lower) ||
+      dbPlans.find((p: any) => lower.startsWith(p.name.trim().toLowerCase())) ||
+      dbPlans.find((p: any) => lower.includes(p.name.trim().toLowerCase())) ||
+      null;
+
     const isTrial =
       lower.includes('trial') ||
       lower.includes('free') ||
-      (requestedPrice === 0 && !lower.includes('monthly') && !lower.includes('year') && !lower.includes('annual'));
-    const isYearly = !isTrial && (lower.includes('year') || lower.includes('annual'));
+      cycleUpper === 'FREE_TRIAL' ||
+      (matchingPlan && Number(matchingPlan.price) === 0 && !lower.includes('tier'));
+    const isYearly =
+      !isTrial &&
+      (cycleUpper === 'YEARLY' ||
+        cycleUpper === 'ANNUAL' ||
+        lower.includes('year') ||
+        lower.includes('annual'));
 
-    let planType: 'FREE_TRIAL' | 'MONTHLY' | 'YEARLY' = isTrial ? 'FREE_TRIAL' : isYearly ? 'YEARLY' : 'MONTHLY';
-    let price = isTrial ? 0 : isYearly ? 120 : 15;
-    let maxProperties = 999999;
-    let maxUnits = 999999;
+    const planType: 'FREE_TRIAL' | 'MONTHLY' | 'YEARLY' = isTrial ? 'FREE_TRIAL' : isYearly ? 'YEARLY' : 'MONTHLY';
 
-    const dbPlans = await prisma.saaSPlan.findMany().catch(() => []);
-    const matchingPlan = dbPlans.find(
-      (p) =>
-        p.name.toLowerCase().includes(lower.replace(' plan', '')) ||
-        lower.includes(p.name.toLowerCase())
-    );
-    if (matchingPlan) {
-      maxProperties = matchingPlan.maxProperties;
-      maxUnits = matchingPlan.maxUnits;
-      if (!isTrial && matchingPlan.price > 0) {
-        price = matchingPlan.price;
-      }
+    let canonicalName = matchingPlan?.name || rawName;
+    let maxProperties = matchingPlan?.maxProperties ?? (isTrial ? 10 : isTier4PlanName(rawName) ? 999999 : 10);
+    let maxUnits = matchingPlan?.maxUnits ?? (isTier4PlanName(rawName) ? 100 : 10);
+    let overagePricePerUnit = Number(matchingPlan?.overagePricePerUnit ?? (isTier4PlanName(rawName) ? 0.5 : 0));
+
+    let price = 0;
+    if (isTrial) {
+      price = 0;
+      canonicalName = matchingPlan?.name || 'Free Trial';
+    } else if (matchingPlan) {
+      price = isYearly
+        ? Number(matchingPlan.yearlyPrice ?? roundCents(Number(matchingPlan.price || 15) * 12))
+        : Number(matchingPlan.price || 15);
+    } else {
+      // Legacy fallback mapping
+      price = isYearly ? 120 : 15;
     }
 
     if (isSuperadmin && requestedPrice !== undefined && !isNaN(Number(requestedPrice)) && Number(requestedPrice) >= 0) {
@@ -1387,15 +1505,296 @@ export class SuperAdminService {
     const planEndsAt = !isTrial ? new Date(now + durationDays * 24 * 60 * 60 * 1000) : null;
 
     return {
-      planName: rawName,
+      planName: canonicalName,
       planType,
-      price,
+      price: roundCents(price),
       isFreeTrial: isTrial,
       durationDays,
       trialEndsAt,
       planEndsAt,
       maxProperties,
       maxUnits,
+      overagePricePerUnit,
+    };
+  }
+
+  async initiateCompanyUpgradePayment(params: {
+    companyId: string;
+    planName?: string;
+    billingCycle?: string;
+    invoiceId?: string;
+    platform?: string;
+    requestOrigin?: string;
+    backendOrigin?: string;
+    apiPrefix?: string;
+  }) {
+    const company = await prisma.company.findUnique({ where: { id: params.companyId } });
+    if (!company) {
+      throw new AppError('Company not found.', 404, 'NOT_FOUND');
+    }
+
+    let amountToCharge = 0;
+    let targetPlanName = params.planName || company.planName || 'Tier 1';
+    let targetPlanType: 'MONTHLY' | 'YEARLY' =
+      String(params.billingCycle || company.planType || 'MONTHLY').toUpperCase() === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
+    let description = '';
+
+    if (params.invoiceId) {
+      await syncCompanyPendingOverageInvoice(company.id).catch(() => {});
+      const invoice = await prisma.saaSInvoice.findFirst({
+        where: { id: params.invoiceId, companyId: company.id },
+      });
+      if (!invoice) {
+        throw new AppError('Invoice not found for this company.', 404, 'NOT_FOUND');
+      }
+      if (invoice.status === 'Paid') {
+        throw new AppError('This invoice is already paid.', 400, 'ALREADY_PAID');
+      }
+      if (invoice.status === 'Cancelled' || invoice.amount <= 0) {
+        throw new AppError('No payment due on this invoice.', 400, 'NO_AMOUNT_DUE');
+      }
+      amountToCharge = roundCents(invoice.amount);
+      targetPlanName = company.planName || 'Tier 4';
+      targetPlanType = String(company.planType || 'MONTHLY').toUpperCase() === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
+      description = `Tier 4 Subscription Invoice (${invoice.transactionId || invoice.id}) for ${company.name}`;
+    } else {
+      const pricing = await this.resolvePlanPricing(targetPlanName, undefined, false, targetPlanType);
+      if (pricing.isFreeTrial || pricing.price <= 0) {
+        throw new AppError('Free Trial does not require payment.', 400, 'FREE_TRIAL_NO_PAYMENT');
+      }
+      targetPlanName = pricing.planName;
+      targetPlanType = pricing.planType === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
+      amountToCharge = pricing.price;
+
+      const isTier4 = isTier4PlanName(targetPlanName) || (pricing.overagePricePerUnit || 0) > 0;
+      if (isTier4 && targetPlanType === 'MONTHLY') {
+        const activeUnits = await countCompanyActiveUnits(company.id);
+        const included = pricing.maxUnits < 999999 ? pricing.maxUnits : 100;
+        const extraUnits = Math.max(0, activeUnits - included);
+        const overage = roundCents(extraUnits * (pricing.overagePricePerUnit || 0.5));
+        amountToCharge = roundCents(amountToCharge + overage);
+      }
+      description = `Plan Upgrade: ${targetPlanName} (${targetPlanType === 'YEARLY' ? 'Annual' : 'Monthly'}) for ${company.name}`;
+    }
+
+    const initialLog = await this.recordPaymentAttempt({
+      companyId: company.id,
+      companyName: company.name,
+      contactName: company.contactName,
+      email: company.email,
+      phone: company.phone,
+      address: (company as any).address,
+      planName: targetPlanName,
+      planType: targetPlanType,
+      amount: amountToCharge,
+      status: 'INITIATED',
+    });
+
+    const isMobile = params.platform === 'mobile';
+    const apiPrefix = params.apiPrefix || '/api/v1';
+    const useBackendCommunicator = isMobile || (!process.env.FRONTEND_URL && !params.requestOrigin);
+
+    const hosted = await authorizeNetService.getHostedPaymentToken({
+      amount: amountToCharge,
+      planName: targetPlanName,
+      description,
+      returnBaseUrl: process.env.FRONTEND_URL || params.requestOrigin,
+      ...(useBackendCommunicator && params.backendOrigin
+        ? {
+            communicatorUrl: `${params.backendOrigin}${apiPrefix}/auth/iframe-communicator`,
+            returnUrl: `${params.backendOrigin}${apiPrefix}/auth/hosted-return?action=return`,
+            cancelUrl: `${params.backendOrigin}${apiPrefix}/auth/hosted-return?action=cancel`,
+          }
+        : {}),
+    });
+
+    return {
+      ...hosted,
+      amount: amountToCharge,
+      planName: targetPlanName,
+      planType: targetPlanType,
+      invoiceId: params.invoiceId || null,
+      paymentAttemptId: initialLog.id,
+    };
+  }
+
+  async completeCompanyUpgradePayment(params: {
+    companyId: string;
+    planName?: string;
+    billingCycle?: string;
+    invoiceId?: string;
+    transactionId: string;
+    authCode?: string;
+    paymentAttemptId?: string;
+  }) {
+    const company = await prisma.company.findUnique({ where: { id: params.companyId } });
+    if (!company) {
+      throw new AppError('Company not found.', 404, 'NOT_FOUND');
+    }
+
+    const gatewayTxId = String(params.transactionId || '').trim();
+    if (!gatewayTxId) {
+      throw new AppError('Payment Transaction ID is required.', 400, 'PAYMENT_REQUIRED');
+    }
+
+    let expectedAmount = 0;
+    let targetPlanName = params.planName || company.planName || 'Tier 1';
+    let targetPlanType: 'MONTHLY' | 'YEARLY' =
+      String(params.billingCycle || company.planType || 'MONTHLY').toUpperCase() === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
+    let invoiceRecord: any = null;
+    let pricing: any = null;
+
+    if (params.invoiceId) {
+      await syncCompanyPendingOverageInvoice(company.id).catch(() => {});
+      invoiceRecord = await prisma.saaSInvoice.findFirst({
+        where: { id: params.invoiceId, companyId: company.id },
+      });
+      if (!invoiceRecord) {
+        throw new AppError('Invoice not found for this company.', 404, 'NOT_FOUND');
+      }
+      if (invoiceRecord.status === 'Paid') {
+        throw new AppError('This invoice is already paid.', 400, 'ALREADY_PAID');
+      }
+      expectedAmount = roundCents(invoiceRecord.amount);
+      targetPlanName = company.planName || 'Tier 4';
+      targetPlanType = String(company.planType || 'MONTHLY').toUpperCase() === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
+    } else {
+      pricing = await this.resolvePlanPricing(targetPlanName, undefined, false, targetPlanType);
+      if (pricing.isFreeTrial || pricing.price <= 0) {
+        throw new AppError('Invalid paid plan selected.', 400, 'INVALID_PLAN');
+      }
+      targetPlanName = pricing.planName;
+      targetPlanType = pricing.planType === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
+      expectedAmount = pricing.price;
+
+      const isTier4 = isTier4PlanName(targetPlanName) || (pricing.overagePricePerUnit || 0) > 0;
+      if (isTier4 && targetPlanType === 'MONTHLY') {
+        const activeUnits = await countCompanyActiveUnits(company.id);
+        const included = pricing.maxUnits < 999999 ? pricing.maxUnits : 100;
+        const extraUnits = Math.max(0, activeUnits - included);
+        const overage = roundCents(extraUnits * (pricing.overagePricePerUnit || 0.5));
+        expectedAmount = roundCents(expectedAmount + overage);
+      }
+    }
+
+    const verifyResult = await authorizeNetService.verifyTransaction(gatewayTxId, expectedAmount);
+    if (!verifyResult.success) {
+      await this.recordPaymentAttempt({
+        paymentAttemptId: params.paymentAttemptId,
+        companyId: company.id,
+        companyName: company.name,
+        contactName: company.contactName,
+        email: company.email,
+        phone: company.phone,
+        address: (company as any).address,
+        planName: targetPlanName,
+        planType: targetPlanType,
+        amount: expectedAmount,
+        status: 'FAILED',
+        transactionId: gatewayTxId,
+        failureReason: verifyResult.message,
+      }).catch(() => {});
+      throw new AppError(`Payment verification failed: ${verifyResult.message}`, 400, 'PAYMENT_FAILED');
+    }
+
+    const finalAmount = verifyResult.amount || expectedAmount;
+    const authCode = verifyResult.authCode || params.authCode || null;
+    const now = new Date();
+    let updatedCompany = company;
+
+    if (invoiceRecord) {
+      const txTag = String(invoiceRecord.transactionId || '');
+      await prisma.saaSInvoice.update({
+        where: { id: invoiceRecord.id },
+        data: {
+          status: 'Paid',
+          paidDate: now,
+          transactionId: `${txTag} | ${gatewayTxId}`,
+        },
+      });
+      if (txTag.startsWith('T4-M-')) {
+        const nextEnd = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+        const nextGrace = new Date(nextEnd.getTime() + 7 * 24 * 60 * 60 * 1000);
+        updatedCompany = await prisma.company.update({
+          where: { id: company.id },
+          data: {
+            planEndsAt: nextEnd,
+            graceEndsAt: nextGrace,
+            status: 'Active',
+          },
+        });
+      }
+    } else if (pricing) {
+      const durationDays = targetPlanType === 'YEARLY' ? 365 : 30;
+      const planEndsAt = new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000);
+      const graceEndsAt = new Date(planEndsAt.getTime() + 7 * 24 * 60 * 60 * 1000);
+      const isTier4 = isTier4PlanName(targetPlanName) || (pricing.overagePricePerUnit || 0) > 0;
+
+      // Void any old Pending Tier 4 cycle invoices on plan upgrade/renewal
+      await prisma.saaSInvoice.updateMany({
+        where: {
+          companyId: company.id,
+          status: 'Pending',
+          OR: [
+            { transactionId: { startsWith: 'T4-Y-OVG-' } },
+            { transactionId: { startsWith: 'T4-M-' } },
+          ],
+        },
+        data: { status: 'Cancelled' },
+      });
+
+      updatedCompany = await prisma.company.update({
+        where: { id: company.id },
+        data: {
+          planName: targetPlanName,
+          planType: targetPlanType,
+          trialEndsAt: null,
+          planEndsAt,
+          graceEndsAt,
+          overageAnchorDate: isTier4 ? now : null,
+          maxProperties: pricing.maxProperties,
+          maxUnits: pricing.maxUnits,
+          status: 'Active',
+        } as any,
+      });
+
+      await this.createInvoice({
+        companyId: company.id,
+        companyName: company.name,
+        planType: targetPlanType,
+        amount: finalAmount,
+        status: 'Paid',
+        dueDate: now,
+        paidDate: now,
+        transactionId: gatewayTxId,
+      });
+    }
+
+    await this.recordPaymentAttempt({
+      paymentAttemptId: params.paymentAttemptId,
+      companyId: company.id,
+      companyName: company.name,
+      contactName: company.contactName,
+      email: company.email,
+      phone: company.phone,
+      address: (company as any).address,
+      planName: targetPlanName,
+      planType: targetPlanType,
+      amount: finalAmount,
+      status: 'PAID',
+      transactionId: gatewayTxId,
+      authCode,
+    }).catch(() => {});
+
+    const usageSummary = await getCompanyUsageSummary(company.id).catch(() => null);
+
+    return {
+      success: true,
+      message: invoiceRecord
+        ? 'Pending subscription invoice paid successfully.'
+        : `Plan upgraded to ${targetPlanName} (${targetPlanType === 'YEARLY' ? 'Yearly' : 'Monthly'}) successfully.`,
+      company: updatedCompany,
+      usageSummary,
     };
   }
 

@@ -9,6 +9,7 @@ import prisma from './config/database';
 import cron from 'node-cron';
 import { autoHealMissingCompanyIds } from './utils/companyHelper.js';
 import { generateAutoInvoices, generateAutoLateFees } from './services/billingAutomation.service';
+import { processTier4SaaSBilling } from './services/tier4Billing.service';
 
 async function bootstrapDb() {
   try {
@@ -60,7 +61,10 @@ async function bootstrapDb() {
     }
 
     const companyTableCols = [
-      'ALTER TABLE companies ADD COLUMN address VARCHAR(500) NULL;'
+      'ALTER TABLE companies ADD COLUMN address VARCHAR(500) NULL;',
+      'ALTER TABLE companies ADD COLUMN overageAnchorDate DATETIME(3) NULL;',
+      'ALTER TABLE saas_plans ADD COLUMN yearlyPrice DOUBLE NULL;',
+      'ALTER TABLE saas_plans ADD COLUMN overagePricePerUnit DOUBLE NULL;'
     ];
 
     for (const sql of companyTableCols) {
@@ -235,6 +239,9 @@ prisma.$connect()
       logger.info('⏰ Running daily midnight billing cron (America/New_York)...');
       generateAutoInvoices().catch(e => logger.error(e, 'Cron auto-invoices error'));
       generateAutoLateFees().catch(e => logger.error(e, 'Cron auto-late-fees error'));
+      processTier4SaaSBilling()
+        .then(r => logger.info(`💳 Tier 4 SaaS billing cron checked ${r.processed} companies, created ${r.created} cycle invoices.`))
+        .catch(e => logger.error(e, 'Cron Tier 4 SaaS billing error'));
     }, {
       timezone: 'America/New_York'
     });

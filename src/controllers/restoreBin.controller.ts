@@ -12,6 +12,7 @@ import {
   purgeTenantPermanently,
   purgeUnitPermanently,
 } from '../utils/permanentDeleteHelper';
+import { assertPropertyLimit, assertUnitLimit } from '../utils/companyLimits';
 
 export class RestoreBinController {
   // Ensure the table exists dynamically
@@ -830,6 +831,13 @@ export class RestoreBinController {
             400
           );
         }
+        const targetCompanyId = item.companyId || companyId || existing?.companyId || undefined;
+        const targetPropStatus = existing
+          ? (entityData.status && entityData.status !== 'Deleted' ? entityData.status : 'Active')
+          : 'Active';
+        if (targetCompanyId && targetPropStatus !== 'Inactive' && targetPropStatus !== 'Deleted') {
+          await assertPropertyLimit(targetCompanyId, 1);
+        }
         if (existing) {
           await prisma.property.update({
             where: { id: entityId },
@@ -878,6 +886,10 @@ export class RestoreBinController {
               400
             );
           }
+        }
+        const targetUnitCompanyId = item.companyId || companyId || undefined;
+        if (targetUnitCompanyId) {
+          await assertUnitLimit(targetUnitCompanyId, 1);
         }
         const conflictCheck = await this.evaluateRestoreConflict(item, entityData);
         const purgeConflicts = Boolean(req.body?.purgeConflicts) || conflictCheck.hasConflict;

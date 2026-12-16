@@ -62,7 +62,7 @@ export class AuthController {
   async createHostedPayment(req: Request, res: Response, next: NextFunction) {
     let attemptId: string | undefined;
     try {
-      const { amount, planName, description, email, companyName, contactName, phone, address } = req.body;
+      const { amount, planName, billingCycle, planType, description, email, companyName, contactName, phone, address } = req.body;
       const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
 
       if (normalizedEmail) {
@@ -79,7 +79,7 @@ export class AuthController {
         }
       }
 
-      const pricing = await superAdminService.resolvePlanPricing(planName, amount);
+      const pricing = await superAdminService.resolvePlanPricing(planName, amount, false, billingCycle || planType);
       if (pricing.isFreeTrial || pricing.price <= 0) {
         throw new AppError('Selected plan does not require gateway payment.', 400, 'FREE_TRIAL_NO_PAYMENT');
       }
@@ -246,10 +246,12 @@ export class AuthController {
         phone,
         address,
         planName,
+        billingCycle,
+        planType,
       } = req.body;
 
       const allowedStatus = status === 'CANCELLED' ? 'CANCELLED' : 'FAILED';
-      const pricing = await superAdminService.resolvePlanPricing(planName);
+      const pricing = await superAdminService.resolvePlanPricing(planName, undefined, false, billingCycle || planType);
 
       const saved = await superAdminService.recordPaymentAttempt({
         paymentAttemptId,

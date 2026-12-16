@@ -6,6 +6,8 @@ import cloudinary from '../config/cloudinary';
 import { createNotification } from '../services/notification.helper';
 import { getNewYorkDateStr } from '../services/billingAutomation.service';
 import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter';
+import { findMatchingSaaSPlan, getCompanyUsageSummary, roundCents } from '../utils/companyLimits';
+import { syncCompanyPendingOverageInvoice } from '../services/tier4Billing.service';
 
 export class PortalController {
   // --- Helper to get tenant for logged in user ---
@@ -1472,17 +1474,88 @@ export class PortalController {
   }
 
   // --- Super Admin Portal Views ---
-  async getSuperAdminBilling(req: Request, res: Response, next: NextFunction) {
+  async getSuperAdminBilling(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
+      const companyId = req.user?.companyId;
+      if (companyId) {
+        const company = await prisma.company.findUnique({ where: { id: companyId } });
+        if (company) {
+          await syncCompanyPendingOverageInvoice(companyId).catch(() => {});
+          const [usage, matchingPlan, pendingInvoices, recentPaid] = await Promise.all([
+            getCompanyUsageSummary(companyId),
+            findMatchingSaaSPlan(company.planName),
+            prisma.saaSInvoice.findMany({
+              where: { companyId, status: 'Pending' },
+              orderBy: { dueDate: 'asc' },
+              take: 5,
+            }),
+            prisma.saaSInvoice.findFirst({
+              where: { companyId, status: 'Paid' },
+              orderBy: { paidDate: 'desc' },
+            }),
+          ]);
+
+          const pType = String(company.planType || 'MONTHLY').toUpperCase();
+          const isTrial = pType === 'FREE_TRIAL';
+          const isYearly = pType === 'YEARLY';
+          const isTier4 = Boolean(usage?.isTier4);
+
+          let dynamicPrice = 0;
+          if (!isTrial) {
+            if (matchingPlan) {
+              dynamicPrice = isYearly
+                ? Number((matchingPlan as any).yearlyPrice ?? roundCents(matchingPlan.price * 12))
+                : Number(matchingPlan.price || 0);
+            } else {
+              dynamicPrice = isYearly ? 120 : 15;
+            }
+          }
+
+          const propLabel =
+            (company.maxProperties ?? 999999) >= 999999 ? 'Unlimited Properties' : `${company.maxProperties} Properties`;
+          const unitLabel = isTier4
+            ? `${usage?.includedUnits ?? 100} Units Included (+$${(usage?.overageRatePerUnit ?? 0.5).toFixed(2)}/extra unit)`
+            : (company.maxUnits ?? 999999) >= 999999
+            ? 'Unlimited Units'
+            : `${company.maxUnits} Units`;
+
+          return sendSuccess({
+            res,
+            data: {
+              planName: company.planName,
+              planType: company.planType,
+              price: roundCents(dynamicPrice),
+              monthlyBasePrice: matchingPlan ? Number(matchingPlan.price || 0) : dynamicPrice,
+              yearlyPrice: matchingPlan ? Number((matchingPlan as any).yearlyPrice ?? 0) : 0,
+              billingCycle: isTrial ? '14-Day Free Trial' : isYearly ? 'Annual' : 'Monthly',
+              nextInvoice: company.planEndsAt || company.trialEndsAt || null,
+              usageLimit: `${propLabel} • ${unitLabel}`,
+              paymentMethod: isTrial ? 'No Card Required (Free Trial)' : 'Authorize.Net Hosted Gateway',
+              maxProperties: company.maxProperties,
+              maxUnits: company.maxUnits,
+              currentProperties: usage?.currentProperties ?? 0,
+              currentUnits: usage?.currentUnits ?? 0,
+              isTier4,
+              includedUnits: usage?.includedUnits ?? company.maxUnits,
+              extraUnits: usage?.extraUnits ?? 0,
+              overageRatePerUnit: usage?.overageRatePerUnit ?? 0,
+              monthlyOverageAmount: usage?.monthlyOverageAmount ?? 0,
+              pendingInvoices: pendingInvoices || [],
+              lastPaidAt: recentPaid?.paidDate || null,
+            },
+          });
+        }
+      }
+
       const plan = await prisma.subscriptionPlan.findFirst();
       return sendSuccess({
         res,
         data: plan || {
-          planName: 'Enterprise SaaS Tier',
-          price: 499,
+          planName: 'Tier 1',
+          price: 15,
           billingCycle: 'Monthly',
-          nextInvoice: new Date('2026-08-01'),
-          usageLimit: 'Unlimited Properties',
+          nextInvoice: null,
+          usageLimit: '10 Properties • 10 Units',
         },
       });
     } catch (error) {

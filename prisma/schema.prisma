@@ -688,12 +688,13 @@ model Company {
   contactName         String
   email               String               @unique
   phone               String
-  address             String?
+  address             String?              @db.VarChar(500)
   planName            String               @default("14-Day Free Trial")
   planType            String               @default("FREE_TRIAL") // "FREE_TRIAL", "MONTHLY", "YEARLY"
   trialEndsAt         DateTime?
   planEndsAt          DateTime?
   graceEndsAt         DateTime?
+  overageAnchorDate   DateTime?
   maxProperties       Int                  @default(999999)
   maxUnits            Int                  @default(999999)
   storageUsed         String               @default("1.2 GB")
@@ -759,8 +760,10 @@ model CompanyUser {
 model SaaSPlan {
   id            String   @id @default(uuid())
   name          String   @unique
-  price         Float
-  billingCycle  String   @default("Monthly")
+  price               Float
+  yearlyPrice         Float?
+  overagePricePerUnit Float?
+  billingCycle        String   @default("Monthly")
   maxProperties Int      @default(999999)
   maxUnits      Int      @default(999999)
   features      String   @db.Text
@@ -789,11 +792,11 @@ model SaaSInvoice {
 model SaaSPaymentLog {
   id            String   @id @default(uuid())
   companyId     String?
-  companyName   String?
-  contactName   String?
-  email         String
+  companyName   String?  @db.VarChar(255)
+  contactName   String?  @db.VarChar(255)
+  email         String   @db.VarChar(255)
   phone         String?
-  address       String?
+  address       String?  @db.VarChar(500)
   planName      String
   planType      String   @default("MONTHLY")
   amount        Float

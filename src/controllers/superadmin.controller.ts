@@ -205,6 +205,81 @@ export class SuperAdminController {
     }
   }
 
+  async initiateUpgradePayment(req: any, res: Response, next: NextFunction) {
+    try {
+      const companyId = req.user?.companyId || req.body?.companyId;
+      if (!companyId) {
+        return res.status(400).json({ success: false, message: 'Company context is required.' });
+      }
+      const { planName, billingCycle, invoiceId, platform } = req.body || {};
+      const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+      const rawHost = req.get('x-forwarded-host') || req.get('host') || '';
+      const rawProto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+      const backendOrigin = rawHost ? `${rawHost.includes('railway.app') ? 'https' : rawProto}://${rawHost}` : '';
+      const apiPrefix = process.env.API_PREFIX || '/api/v1';
+
+      const result = await superAdminService.initiateCompanyUpgradePayment({
+        companyId,
+        planName,
+        billingCycle,
+        invoiceId,
+        platform,
+        requestOrigin,
+        backendOrigin,
+        apiPrefix,
+      });
+      return sendSuccess({ res, data: result, message: 'Upgrade checkout session initialized.' });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async confirmUpgradePayment(req: any, res: Response, next: NextFunction) {
+    try {
+      const companyId = req.user?.companyId || req.body?.companyId;
+      if (!companyId) {
+        return res.status(400).json({ success: false, message: 'Company context is required.' });
+      }
+      const { planName, billingCycle, invoiceId, transactionId, authCode, paymentAttemptId } = req.body || {};
+      const result = await superAdminService.completeCompanyUpgradePayment({
+        companyId,
+        planName,
+        billingCycle,
+        invoiceId,
+        transactionId,
+        authCode,
+        paymentAttemptId,
+      });
+      return sendSuccess({ res, data: result, message: result.message });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async logUpgradeAttempt(req: any, res: Response, next: NextFunction) {
+    try {
+      const companyId = req.user?.companyId || req.body?.companyId;
+      const { paymentAttemptId, status, failureReason, transactionId, authCode, planName, billingCycle, amount } = req.body || {};
+      const allowedStatus = status === 'CANCELLED' ? 'CANCELLED' : 'FAILED';
+      const pricing = await superAdminService.resolvePlanPricing(planName, undefined, false, billingCycle);
+      const saved = await superAdminService.recordPaymentAttempt({
+        paymentAttemptId,
+        companyId: companyId || null,
+        email: req.user?.email || 'unknown@example.com',
+        planName: pricing.planName,
+        planType: pricing.planType,
+        amount: typeof amount === 'number' && amount > 0 ? amount : pricing.price,
+        status: allowedStatus,
+        transactionId: transactionId || null,
+        authCode: authCode || null,
+        failureReason: failureReason || (allowedStatus === 'CANCELLED' ? 'User cancelled upgrade checkout.' : 'Upgrade payment failed.'),
+      });
+      return sendSuccess({ res, data: saved });
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async updateInvoiceStatus(req: Request, res: Response, next: NextFunction) {
     try {
       const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;

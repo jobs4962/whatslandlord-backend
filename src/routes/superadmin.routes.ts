@@ -29,6 +29,9 @@ router.get('/invoices', (req, res, next) => superAdminController.getInvoices(req
 router.get('/payment-history', (req, res, next) => superAdminController.getPaymentLogs(req, res, next));
 router.post('/invoices', (req, res, next) => superAdminController.createInvoice(req, res, next));
 router.post('/process-payment', (req, res, next) => superAdminController.processSubscriptionPayment(req, res, next));
+router.post('/upgrade/accept-hosted-token', (req, res, next) => superAdminController.initiateUpgradePayment(req, res, next));
+router.post('/upgrade/confirm', (req, res, next) => superAdminController.confirmUpgradePayment(req, res, next));
+router.post('/upgrade/log-attempt', (req, res, next) => superAdminController.logUpgradeAttempt(req, res, next));
 router.put('/invoices/:id/status', (req, res, next) => superAdminController.updateInvoiceStatus(req, res, next));
 
 // Stats
