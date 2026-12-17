@@ -38,6 +38,19 @@ export class AuthController {
     }
   }
 
+  async getSessionStatus(req: any, res: Response, next: NextFunction) {
+    try {
+      const userId = req.user?.userId;
+      if (!userId) {
+        throw new AppError('Authentication credentials are required.', 401, 'UNAUTHORIZED');
+      }
+      const result = await authService.getSessionStatus(userId);
+      return sendSuccess({ res, data: result });
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async changePassword(req: any, res: Response, next: NextFunction) {
     try {
       const { currentPassword, newPassword } = req.body;

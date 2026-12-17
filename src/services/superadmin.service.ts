@@ -1637,6 +1637,27 @@ export class SuperAdminService {
       throw new AppError('Payment Transaction ID is required.', 400, 'PAYMENT_REQUIRED');
     }
 
+    // Idempotency guard: if this Authorize.Net transaction was already processed, return without double-extending dates
+    const alreadyProcessedInvoice = await prisma.saaSInvoice.findFirst({
+      where: {
+        companyId: company.id,
+        status: 'Paid',
+        OR: [
+          { transactionId: gatewayTxId },
+          { transactionId: { endsWith: `| ${gatewayTxId}` } },
+        ],
+      },
+    });
+    if (alreadyProcessedInvoice) {
+      const usageSummary = await getCompanyUsageSummary(company.id).catch(() => null);
+      return {
+        success: true,
+        message: 'Payment already verified and applied to your subscription.',
+        company,
+        usageSummary,
+      };
+    }
+
     let expectedAmount = 0;
     let targetPlanName = params.planName || company.planName || 'Tier 1';
     let targetPlanType: 'MONTHLY' | 'YEARLY' =
@@ -1713,7 +1734,9 @@ export class SuperAdminService {
         },
       });
       if (txTag.startsWith('T4-M-')) {
-        const nextEnd = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+        const existingEnd = company.planEndsAt ? new Date(company.planEndsAt) : null;
+        const cycleBase = existingEnd && existingEnd > now ? existingEnd : now;
+        const nextEnd = new Date(cycleBase.getTime() + 30 * 24 * 60 * 60 * 1000);
         const nextGrace = new Date(nextEnd.getTime() + 7 * 24 * 60 * 60 * 1000);
         updatedCompany = await prisma.company.update({
           where: { id: company.id },
@@ -1726,9 +1749,23 @@ export class SuperAdminService {
       }
     } else if (pricing) {
       const durationDays = targetPlanType === 'YEARLY' ? 365 : 30;
-      const planEndsAt = new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000);
+      const oldPlanType = String(company.planType || 'FREE_TRIAL').toUpperCase();
+      const oldPlanEndsAt = company.planEndsAt ? new Date(company.planEndsAt) : null;
+      const isSamePlanRenewal =
+        oldPlanType !== 'FREE_TRIAL' &&
+        String(company.planName || '').trim().toLowerCase() === targetPlanName.trim().toLowerCase();
+
+      // Carry forward remaining active days when renewing early so zero paid days are lost
+      const cycleBase = isSamePlanRenewal && oldPlanEndsAt && oldPlanEndsAt > now ? oldPlanEndsAt : now;
+      const planEndsAt = new Date(cycleBase.getTime() + durationDays * 24 * 60 * 60 * 1000);
       const graceEndsAt = new Date(planEndsAt.getTime() + 7 * 24 * 60 * 60 * 1000);
       const isTier4 = isTier4PlanName(targetPlanName) || (pricing.overagePricePerUnit || 0) > 0;
+      const preservedOverageAnchor =
+        isTier4 && isSamePlanRenewal && targetPlanType === 'YEARLY' && (company as any).overageAnchorDate
+          ? new Date((company as any).overageAnchorDate)
+          : isTier4
+          ? now
+          : null;
 
       // Void any old Pending Tier 4 cycle invoices on plan upgrade/renewal
       await prisma.saaSInvoice.updateMany({
@@ -1751,7 +1788,7 @@ export class SuperAdminService {
           trialEndsAt: null,
           planEndsAt,
           graceEndsAt,
-          overageAnchorDate: isTier4 ? now : null,
+          overageAnchorDate: preservedOverageAnchor,
           maxProperties: pricing.maxProperties,
           maxUnits: pricing.maxUnits,
           status: 'Active',

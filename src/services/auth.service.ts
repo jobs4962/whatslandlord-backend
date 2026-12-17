@@ -4,6 +4,78 @@ import { generateAccessToken, generateRefreshToken, verifyRefreshToken } from '.
 import { AppError } from '../utils/appError';
 import { ensureRole } from '../utils/roleHelper';
 
+export function computeCompanySubscriptionState(compObj: any) {
+  let isTrialExpired = false;
+  let isInGracePeriod = false;
+  let isAccessBlocked = false;
+
+  if (!compObj) {
+    return {
+      isTrialExpired,
+      isInGracePeriod,
+      isAccessBlocked,
+      planName: null,
+      planType: 'FREE_TRIAL',
+      maxProperties: 999999,
+      maxUnits: 999999,
+      trialEndsAt: null,
+      planEndsAt: null,
+      graceEndsAt: null,
+    };
+  }
+
+  const now = new Date();
+  const pName = (compObj.planName || '').toLowerCase();
+  const pType =
+    compObj.planType ||
+    (pName.includes('trial') || pName.includes('free')
+      ? 'FREE_TRIAL'
+      : pName.includes('yearly') || pName.includes('annual')
+      ? 'YEARLY'
+      : 'MONTHLY');
+
+  const planEndsAt = compObj.planEndsAt
+    ? new Date(compObj.planEndsAt)
+    : compObj.trialEndsAt
+    ? new Date(compObj.trialEndsAt)
+    : null;
+  const graceEndsAt = compObj.graceEndsAt
+    ? new Date(compObj.graceEndsAt)
+    : planEndsAt && pType !== 'FREE_TRIAL'
+    ? new Date(planEndsAt.getTime() + 7 * 24 * 60 * 60 * 1000)
+    : null;
+
+  if (pType === 'FREE_TRIAL') {
+    if (planEndsAt && now > planEndsAt) {
+      isTrialExpired = true;
+      isAccessBlocked = true; // Free trial has 0 extension
+    }
+  } else {
+    // Paid Plan (Monthly or Yearly)
+    if (planEndsAt && now > planEndsAt) {
+      if (graceEndsAt && now <= graceEndsAt) {
+        isInGracePeriod = true;
+        isAccessBlocked = false; // Grace period active: 1 week extension allowed with warning banner
+      } else {
+        isAccessBlocked = true; // Grace period ended: Service OFF
+      }
+    }
+  }
+
+  return {
+    isTrialExpired,
+    isInGracePeriod,
+    isAccessBlocked,
+    planName: compObj.planName || null,
+    planType: compObj.planType || pType,
+    maxProperties: compObj.maxProperties || 999999,
+    maxUnits: compObj.maxUnits || 999999,
+    trialEndsAt: compObj.trialEndsAt || compObj.planEndsAt || null,
+    planEndsAt: compObj.planEndsAt || compObj.trialEndsAt || null,
+    graceEndsAt: compObj.graceEndsAt || null,
+  };
+}
+
 export class AuthService {
   async login(email: string, pass: string) {
     let user = await prisma.user.findUnique({
@@ -33,36 +105,11 @@ export class AuthService {
       throw new AppError('Invalid credentials provided.', 401, 'INVALID_CREDENTIALS');
     }
 
-    let isTrialExpired = false;
-    let isInGracePeriod = false;
-    let isAccessBlocked = false;
-
     const compObj = user.company as any;
+    const subState = computeCompanySubscriptionState(compObj);
+    const { isTrialExpired, isInGracePeriod, isAccessBlocked } = subState;
+
     if (compObj) {
-      const now = new Date();
-      const pName = (compObj.planName || '').toLowerCase();
-      const pType = compObj.planType || (pName.includes('trial') || pName.includes('free') ? 'FREE_TRIAL' : (pName.includes('yearly') || pName.includes('annual') ? 'YEARLY' : 'MONTHLY'));
-      
-      const planEndsAt = compObj.planEndsAt ? new Date(compObj.planEndsAt) : (compObj.trialEndsAt ? new Date(compObj.trialEndsAt) : null);
-      const graceEndsAt = compObj.graceEndsAt ? new Date(compObj.graceEndsAt) : (planEndsAt && pType !== 'FREE_TRIAL' ? new Date(planEndsAt.getTime() + 7 * 24 * 60 * 60 * 1000) : null);
-
-      if (pType === 'FREE_TRIAL') {
-        if (planEndsAt && now > planEndsAt) {
-          isTrialExpired = true;
-          isAccessBlocked = true; // Free trial has 0 extension
-        }
-      } else {
-        // Paid Plan (Monthly or Yearly)
-        if (planEndsAt && now > planEndsAt) {
-          if (graceEndsAt && now <= graceEndsAt) {
-            isInGracePeriod = true;
-            isAccessBlocked = false; // Grace period active: 1 week extension allowed with warning banner
-          } else {
-            isAccessBlocked = true; // Grace period ended: Service OFF
-          }
-        }
-      }
-
       // If subscription is blocked AND user is NOT Property Manager or SuperAdmin (e.g. Tenant, Owner, Staff), block login completely!
       const roleName = user.role?.name || '';
       if (isAccessBlocked && roleName !== 'Property Manager' && roleName !== 'Super Admin' && roleName !== 'Admin') {
@@ -134,6 +181,44 @@ export class AuthService {
       },
       accessToken,
       refreshToken,
+    };
+  }
+
+  async getSessionStatus(userId: string) {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      include: { role: true, company: true },
+    });
+
+    if (!user || user.status !== 'Active') {
+      return {
+        forceLogout: true,
+        reason: 'Your account has been deactivated. Please contact support.',
+      };
+    }
+
+    if (user.companyId && user.company && user.company.status !== 'Active') {
+      return {
+        forceLogout: true,
+        reason: 'Your company account is suspended. Please contact support.',
+      };
+    }
+
+    const subState = computeCompanySubscriptionState(user.company);
+    const roleName = user.role?.name || '';
+    const isManagerOrAdmin = roleName === 'Property Manager' || roleName === 'Super Admin' || roleName === 'Admin';
+
+    if (subState.isAccessBlocked && !isManagerOrAdmin) {
+      return {
+        ...subState,
+        forceLogout: true,
+        reason: 'Your company subscription has expired. Please contact your Property Manager to renew.',
+      };
+    }
+
+    return {
+      ...subState,
+      forceLogout: false,
     };
   }
 

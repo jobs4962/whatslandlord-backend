@@ -151,7 +151,14 @@ export async function processTier4SaaSBilling(): Promise<{ processed: number; cr
         const periodKey = `T4-Y-OVG-${company.id}-${cycleDateStr}`;
 
         const existing = await prisma.saaSInvoice.findFirst({
-          where: { companyId: company.id, transactionId: periodKey },
+          where: {
+            companyId: company.id,
+            status: { in: ['Pending', 'Paid'] },
+            OR: [
+              { transactionId: periodKey },
+              { transactionId: { startsWith: `${periodKey} |` } },
+            ],
+          },
         });
 
         if (existing) {
@@ -186,7 +193,14 @@ export async function processTier4SaaSBilling(): Promise<{ processed: number; cr
 
         const periodKey = `T4-M-${company.id}-${endsNyStr}`;
         const existing = await prisma.saaSInvoice.findFirst({
-          where: { companyId: company.id, transactionId: periodKey },
+          where: {
+            companyId: company.id,
+            status: { in: ['Pending', 'Paid'] },
+            OR: [
+              { transactionId: periodKey },
+              { transactionId: { startsWith: `${periodKey} |` } },
+            ],
+          },
         });
 
         if (existing) {

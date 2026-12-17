@@ -18,8 +18,92 @@ export class UnitController {
   async checkLimit(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
       const companyId = req.user?.companyId;
-      const count = Math.max(1, Number(req.body?.count) || 1);
+      const body = req.body || {};
+      const unitNumbers: string[] = Array.isArray(body.unitNumbers)
+        ? body.unitNumbers.map((u: any) => String(u || '').trim()).filter(Boolean)
+        : [];
+      const count = Math.max(1, Number(body.count) || unitNumbers.length || 1);
+      const propertyId = body.propertyId ? String(body.propertyId).trim() : '';
+      const buildingId = body.buildingId ? String(body.buildingId).trim() : '';
+
+      // 1. Check SaaS subscription unit limit
       const result = await assertUnitLimit(companyId, count);
+
+      // 2. Check duplicate unit numbers inside the same submission batch
+      if (unitNumbers.length > 1) {
+        const seen = new Set<string>();
+        for (const num of unitNumbers) {
+          const norm = num.toLowerCase();
+          if (seen.has(norm)) {
+            throw new AppError(
+              `Duplicate unit number '${num}' found in your form. Please use unique unit numbers — no units were saved.`,
+              400,
+              'DUPLICATE_UNIT'
+            );
+          }
+          seen.add(norm);
+        }
+      }
+
+      // 3. Check Property/Building unit capacity & DB duplicate unit numbers BEFORE creating any unit
+      if (propertyId) {
+        const property = await prisma.property.findFirst({
+          where: companyId ? { id: propertyId, companyId } : { id: propertyId },
+        });
+        if (!property) {
+          throw new AppError('Property not found.', 404, 'NOT_FOUND');
+        }
+
+        const softDeleted = await getSoftDeletedSets(companyId);
+        const deletedUnitIds = Array.from(softDeleted.units);
+
+        let targetBuilding = buildingId
+          ? await prisma.building.findFirst({
+              where: companyId ? { id: buildingId, property: { companyId } } : { id: buildingId },
+            })
+          : null;
+        if (!targetBuilding) {
+          targetBuilding = await prisma.building.findFirst({
+            where: { propertyId },
+          });
+        }
+
+        if (targetBuilding && targetBuilding.unitsCount > 0) {
+          const currentBuildingUnits = await prisma.unit.count({
+            where: {
+              buildingId: targetBuilding.id,
+              ...(deletedUnitIds.length > 0 ? { id: { notIn: deletedUnitIds } } : {}),
+            },
+          });
+          if (currentBuildingUnits + count > targetBuilding.unitsCount) {
+            throw new AppError(
+              `Cannot add ${count} unit(s). Property '${property.name}' is restricted to a maximum of ${targetBuilding.unitsCount} units (current: ${currentBuildingUnits}). No units were saved.`,
+              400,
+              'PROPERTY_CAPACITY_REACHED'
+            );
+          }
+        }
+
+        if (unitNumbers.length > 0) {
+          const existingUnits = await prisma.unit.findMany({
+            where: {
+              propertyId,
+              ...(deletedUnitIds.length > 0 ? { id: { notIn: deletedUnitIds } } : {}),
+            },
+            select: { unitNumber: true },
+          });
+          const existingSet = new Set(existingUnits.map((u) => String(u.unitNumber || '').trim().toLowerCase()));
+          const dup = unitNumbers.find((n) => existingSet.has(n.toLowerCase()));
+          if (dup) {
+            throw new AppError(
+              `Unit '${dup}' already exists in '${property.name}'. No units were saved.`,
+              400,
+              'DUPLICATE_UNIT'
+            );
+          }
+        }
+      }
+
       return sendSuccess({ res, data: { allowed: true, count, ...result } });
     } catch (error) {
       next(error);
