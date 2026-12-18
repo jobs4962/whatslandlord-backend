@@ -4,6 +4,7 @@ import prisma from '../config/database';
 import { getManagerCompanyId } from '../utils/companyHelper';
 import { authorizeNetService } from './authorizeNet.service';
 import { AppError } from '../utils/appError';
+import { getSoftDeletedSets } from '../utils/restoreBinFilter';
 import {
   TIER4_MAX_LIMIT,
   calculateExtraPropertyCharge,
@@ -1971,13 +1972,21 @@ export class SuperAdminService {
 
   // Super Admin Stats Aggregation (100% real DB metrics, zero hardcoded fallbacks)
   async getStats() {
-    const [companies, companyUsers, totalPlans, paidInvoices] = await Promise.all([
+    const [companies, companyUsers, tenants, owners, softDeleted, totalPlans, paidInvoices] = await Promise.all([
       prisma.company.findMany({
         select: { id: true, status: true, planName: true, planType: true, createdAt: true },
       }),
       prisma.companyUser.findMany({
         select: { id: true, status: true, createdAt: true },
       }),
+      prisma.tenant.findMany({
+        where: { status: { not: 'Inactive' } },
+        select: { id: true, status: true, createdAt: true },
+      }),
+      prisma.owner.findMany({
+        select: { id: true, createdAt: true },
+      }),
+      getSoftDeletedSets(),
       prisma.saaSPlan.count(),
       prisma.saaSInvoice.findMany({
         where: { status: 'Paid' },
@@ -1985,10 +1994,19 @@ export class SuperAdminService {
       }),
     ]);
 
+    const activeTenantsList = tenants.filter(
+      (t) => t.status === 'Active' && !softDeleted.tenants.has(t.id)
+    );
+    const activeOwnersList = owners.filter((o) => !softDeleted.owners.has(o.id));
+    const activeTeamList = companyUsers.filter((u) => u.status === 'Active');
+
     const totalCompanies = companies.length;
     const activeCompanies = companies.filter((c) => c.status === 'Active').length;
-    const totalUsers = companyUsers.length;
-    const activeUsers = companyUsers.filter((u) => u.status === 'Active').length;
+    const activeTeamUsers = activeTeamList.length;
+    const activeTenants = activeTenantsList.length;
+    const activeOwners = activeOwnersList.length;
+    const activeUsers = activeTeamUsers + activeTenants + activeOwners;
+    const totalUsers = companyUsers.length + activeTenantsList.length + activeOwnersList.length;
     const totalInvoices = paidInvoices.length;
 
     const now = new Date();
@@ -1996,7 +2014,10 @@ export class SuperAdminService {
     const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
 
     const newCompaniesThisMonth = companies.filter((c) => new Date(c.createdAt) >= startOfMonth).length;
-    const newUsersThisWeek = companyUsers.filter((u) => new Date(u.createdAt) >= sevenDaysAgo).length;
+    const newUsersThisWeek =
+      companyUsers.filter((u) => new Date(u.createdAt) >= sevenDaysAgo).length +
+      activeTenantsList.filter((t) => new Date(t.createdAt) >= sevenDaysAgo).length +
+      activeOwnersList.filter((o) => new Date(o.createdAt) >= sevenDaysAgo).length;
 
     const totalArr = paidInvoices.reduce((sum, inv) => sum + (Number(inv.amount) || 0), 0);
 
@@ -2031,7 +2052,7 @@ export class SuperAdminService {
       }
     }
 
-    for (const u of companyUsers) {
+    for (const u of [...companyUsers, ...activeTenantsList, ...activeOwnersList]) {
       const dt = new Date(u.createdAt);
       const bucket = monthBuckets.find((b) => b.year === dt.getFullYear() && b.month === dt.getMonth());
       if (bucket) {
@@ -2079,6 +2100,9 @@ export class SuperAdminService {
       activeCompanies,
       totalUsers,
       activeUsers,
+      activeTeamUsers,
+      activeTenants,
+      activeOwners,
       totalPlans,
       totalInvoices,
       totalArr,
