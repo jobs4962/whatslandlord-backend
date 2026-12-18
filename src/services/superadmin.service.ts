@@ -16,45 +16,131 @@ import {
 import { syncCompanyPendingOverageInvoice } from './tier4Billing.service';
 
 export class SuperAdminService {
+  /**
+   * Computes active, non-soft-deleted resource counts per company
+   * matching Dashboard KPI rules so Company Details & lists never count Inactive/Restore Bin records.
+   */
+  private async getActiveCountsByCompany(companyId?: string) {
+    const companyWhere = companyId ? { companyId } : {};
+    const [companyUsers, properties, tenants, owners, softDeleted] = await Promise.all([
+      prisma.companyUser.findMany({
+        where: companyWhere,
+        select: { id: true, companyId: true, status: true },
+      }),
+      prisma.property.findMany({
+        where: companyWhere,
+        select: { id: true, companyId: true, status: true },
+      }),
+      prisma.tenant.findMany({
+        where: { ...companyWhere, status: 'Active' },
+        select: { id: true, companyId: true, status: true },
+      }),
+      prisma.owner.findMany({
+        where: companyWhere,
+        select: { id: true, companyId: true },
+      }),
+      getSoftDeletedSets(companyId),
+    ]);
+
+    const countsMap = new Map<string, { users: number; properties: number; tenants: number; owners: number }>();
+    const ensure = (cid: string | null | undefined) => {
+      const key = String(cid || '');
+      if (!countsMap.has(key)) {
+        countsMap.set(key, { users: 0, properties: 0, tenants: 0, owners: 0 });
+      }
+      return countsMap.get(key)!;
+    };
+
+    for (const u of companyUsers) {
+      if (u.status === 'Active') ensure(u.companyId).users += 1;
+    }
+    for (const p of properties) {
+      const st = String(p.status || '');
+      if (st !== 'Inactive' && st !== 'Deleted' && !softDeleted.properties.has(p.id)) {
+        ensure(p.companyId).properties += 1;
+      }
+    }
+    for (const t of tenants) {
+      if (t.status === 'Active' && !softDeleted.tenants.has(t.id)) {
+        ensure(t.companyId).tenants += 1;
+      }
+    }
+    for (const o of owners) {
+      if (!softDeleted.owners.has(o.id)) {
+        ensure(o.companyId).owners += 1;
+      }
+    }
+
+    return countsMap;
+  }
+
   // Companies Directory
   async getCompanies() {
-    return prisma.company.findMany({
-      include: {
-        users: true,
-        invoices: true,
-        _count: {
-          select: {
-            properties: true,
-            tenants: true,
-            owners: true,
-            users: true,
-            portalUsers: true,
-            invoices: true,
+    const [companies, countsMap] = await Promise.all([
+      prisma.company.findMany({
+        include: {
+          users: true,
+          invoices: true,
+          _count: {
+            select: {
+              properties: true,
+              tenants: true,
+              owners: true,
+              users: true,
+              portalUsers: true,
+              invoices: true,
+            },
           },
         },
-      },
-      orderBy: { createdAt: 'desc' },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.getActiveCountsByCompany(),
+    ]);
+
+    return companies.map((company) => {
+      const active = countsMap.get(company.id) || { users: 0, properties: 0, tenants: 0, owners: 0 };
+      return {
+        ...company,
+        _count: {
+          ...company._count,
+          ...active,
+        },
+      };
     });
   }
 
   async getCompanyById(id: string) {
-    return prisma.company.findUnique({
-      where: { id },
-      include: {
-        users: true,
-        invoices: true,
-        _count: {
-          select: {
-            properties: true,
-            tenants: true,
-            owners: true,
-            users: true,
-            portalUsers: true,
-            invoices: true,
+    const [company, countsMap] = await Promise.all([
+      prisma.company.findUnique({
+        where: { id },
+        include: {
+          users: true,
+          invoices: true,
+          _count: {
+            select: {
+              properties: true,
+              tenants: true,
+              owners: true,
+              users: true,
+              portalUsers: true,
+              invoices: true,
+            },
           },
         },
+      }),
+      this.getActiveCountsByCompany(id),
+    ]);
+
+    if (!company) return null;
+
+    const active = countsMap.get(company.id) || { users: 0, properties: 0, tenants: 0, owners: 0 };
+    return {
+      ...company,
+      _count: {
+        ...company._count,
+        ...active,
       },
-    });
+    };
   }
 
   async createCompany(data: {
