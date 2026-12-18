@@ -501,7 +501,7 @@ export class PropertyService {
       paymentAccountId = null;
       encryptedPaymentToken = null;
       paymentTokenIv = null;
-    } else if (data.paymentAuthToken) {
+    } else if (data.paymentAuthToken && data.paymentAuthToken !== '******') {
       try {
         const encrypted = encrypt(data.paymentAuthToken);
         encryptedPaymentToken = encrypted.encryptedText;

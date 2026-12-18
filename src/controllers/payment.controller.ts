@@ -93,7 +93,7 @@ export class PaymentController {
     try {
       const companyId = req.user?.companyId;
       const { amount, currency, propertyId } = req.body;
-      const order = await paymentService.createRazorpayOrder(Number(amount), currency || 'USD', companyId, propertyId);
+      const order = await paymentService.createRazorpayOrder(Number(amount), currency || 'USD', companyId, propertyId, req.user);
       return sendSuccess({ res, data: order });
     } catch (error) {
       next(error);
@@ -108,6 +108,97 @@ export class PaymentController {
         razorpayOrderId,
         razorpayPaymentId,
         razorpaySignature,
+        amount: Number(amount),
+        companyId,
+        propertyId,
+        userEmail: req.user?.email,
+        userRole: req.user?.roleName || (req.user as any)?.role,
+      });
+      return sendSuccess({ res, data: result });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async createStripeSession(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      const companyId = req.user?.companyId;
+      const { amount, propertyId, successUrl, cancelUrl } = req.body;
+      const origin = (req.headers.origin as string) || process.env.FRONTEND_URL || 'http://localhost:5173';
+      const rawHost = req.get('host') || '';
+      const backendOrigin = rawHost ? `${rawHost.includes('railway.app') ? 'https' : req.protocol}://${rawHost}` : '';
+      const isMobile = req.body.platform === 'mobile';
+      const resolvedSuccessUrl =
+        successUrl ||
+        (isMobile
+          ? `${backendOrigin}/api/v1/auth/hosted-return?action=return&session_id={CHECKOUT_SESSION_ID}`
+          : `${origin}/tenant/payments?stripe_status=success&stripe_session_id={CHECKOUT_SESSION_ID}${propertyId ? `&property_id=${encodeURIComponent(propertyId)}` : ''}`);
+      const resolvedCancelUrl =
+        cancelUrl ||
+        (isMobile
+          ? `${backendOrigin}/api/v1/auth/hosted-return?action=cancel`
+          : `${origin}/tenant/payments?stripe_status=cancelled`);
+
+      const session = await paymentService.createStripeCheckoutSession({
+        amount: Number(amount),
+        companyId,
+        propertyId,
+        user: req.user,
+        successUrl: resolvedSuccessUrl,
+        cancelUrl: resolvedCancelUrl,
+      });
+      return sendSuccess({ res, data: session });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async verifyStripePayment(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      const companyId = req.user?.companyId;
+      const { sessionId, propertyId } = req.body;
+      const result = await paymentService.verifyStripeSession({
+        sessionId,
+        companyId,
+        propertyId,
+        userEmail: req.user?.email,
+        userRole: req.user?.roleName || (req.user as any)?.role,
+      });
+      return sendSuccess({ res, data: result });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async createAuthorizeNetToken(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      const companyId = req.user?.companyId;
+      const { amount, propertyId, platform } = req.body;
+      const requestOrigin = (req.headers.origin as string) || undefined;
+      const rawHost = req.get('host') || '';
+      const backendOrigin = rawHost ? `${rawHost.includes('railway.app') ? 'https' : req.protocol}://${rawHost}` : '';
+      const result = await paymentService.createAuthorizeNetHostedToken({
+        amount: Number(amount),
+        companyId,
+        propertyId,
+        user: req.user,
+        platform,
+        requestOrigin,
+        backendOrigin,
+        apiPrefix: '/api/v1',
+      });
+      return sendSuccess({ res, data: result });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async verifyAuthorizeNetPayment(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      const companyId = req.user?.companyId;
+      const { transactionId, amount, propertyId } = req.body;
+      const result = await paymentService.verifyAuthorizeNetPayment({
+        transactionId,
         amount: Number(amount),
         companyId,
         propertyId,

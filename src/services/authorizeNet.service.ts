@@ -32,7 +32,87 @@ export interface AuthorizeNetVerificationResult {
   message: string;
 }
 
+export interface AuthorizeNetCredentialsOverride {
+  apiLoginId: string;
+  transactionKey: string;
+  environment?: string;
+}
+
 export class AuthorizeNetService {
+  /**
+   * Builds gateway endpoints from explicit merchant credentials (no env fallback).
+   */
+  public buildConfigFromCredentials(creds: AuthorizeNetCredentialsOverride) {
+    const apiLoginId = (creds.apiLoginId || '').trim();
+    const transactionKey = (creds.transactionKey || '').trim();
+    const envName = (creds.environment || process.env.AUTHORIZE_NET_ENV || 'sandbox').trim().toLowerCase();
+    const isSandbox = envName !== 'production' && envName !== 'live';
+
+    if (!apiLoginId || !transactionKey) {
+      throw new AppError(
+        'Authorize.Net merchant credentials are missing or incomplete.',
+        400,
+        'PAYMENT_GATEWAY_NOT_CONFIGURED'
+      );
+    }
+
+    return {
+      apiLoginId,
+      transactionKey,
+      environment: isSandbox ? 'sandbox' : 'production',
+      isSandbox,
+      apiHostname: isSandbox ? 'apitest.authorize.net' : 'api.authorize.net',
+      hostedUrl: isSandbox ? 'https://test.authorize.net/payment/payment' : 'https://accept.authorize.net/payment/payment',
+    };
+  }
+
+  /**
+   * Verifies merchant credentials with Authorize.Net authenticateTestRequest.
+   * Checks configured environment first, and falls back to the alternate Authorize.Net environment
+   * so both sandbox and live merchant keys validate accurately.
+   */
+  async testMerchantCredentials(creds: AuthorizeNetCredentialsOverride): Promise<{ success: boolean; environment?: 'sandbox' | 'production'; message: string }> {
+    const primary = this.buildConfigFromCredentials(creds);
+    const alternateEnv = primary.isSandbox ? 'production' : 'sandbox';
+    const alternate = this.buildConfigFromCredentials({ ...creds, environment: alternateEnv });
+
+    for (const cfg of [primary, alternate]) {
+      try {
+        const parsed = await this.postGatewayRequest(cfg.apiHostname, {
+          authenticateTestRequest: {
+            merchantAuthentication: {
+              name: cfg.apiLoginId,
+              transactionKey: cfg.transactionKey,
+            },
+          },
+        });
+        if (parsed?.messages?.resultCode === 'Ok') {
+          return {
+            success: true,
+            environment: cfg.environment as 'sandbox' | 'production',
+            message: `Authorize.Net verification successful (${cfg.environment} merchant)!`,
+          };
+        }
+        const code = parsed?.messages?.message?.[0]?.code;
+        if (code !== 'E00007') {
+          return {
+            success: false,
+            message: parsed?.messages?.message?.[0]?.text || 'Authorize.Net authentication failed.',
+          };
+        }
+      } catch (err: any) {
+        if (cfg === alternate) {
+          return { success: false, message: `Authorize.Net connection failed: ${err.message}` };
+        }
+      }
+    }
+
+    return {
+      success: false,
+      message: 'Authorize.Net API Login ID or Transaction Key is invalid (User authentication failed).',
+    };
+  }
+
   /**
    * Reads Authorize.Net credentials strictly from process.env without hardcoded defaults.
    */
@@ -128,18 +208,20 @@ export class AuthorizeNetService {
     communicatorUrl?: string;
     returnUrl?: string;
     cancelUrl?: string;
+    buttonText?: string;
+    credentials?: AuthorizeNetCredentialsOverride;
   }): Promise<{ token: string; hostedUrl: string; environment: string }> {
-    const config = this.getConfig();
+    let config = data.credentials ? this.buildConfigFromCredentials(data.credentials) : this.getConfig();
     const baseUrl = this.resolveReturnBaseUrl(data.returnBaseUrl);
     const resolvedReturnUrl = data.returnUrl || `${baseUrl}/landing`;
     const resolvedCancelUrl = data.cancelUrl || `${baseUrl}/landing`;
     const resolvedCommunicatorUrl = data.communicatorUrl || `${baseUrl}/iframeCommunicator.html`;
 
-    const payload = {
+    const buildPayload = (cfg: ReturnType<AuthorizeNetService['getConfig']>) => ({
       getHostedPaymentPageRequest: {
         merchantAuthentication: {
-          name: config.apiLoginId,
-          transactionKey: config.transactionKey,
+          name: cfg.apiLoginId,
+          transactionKey: cfg.transactionKey,
         },
         transactionRequest: {
           transactionType: 'authCaptureTransaction',
@@ -162,7 +244,7 @@ export class AuthorizeNetService {
             },
             {
               settingName: 'hostedPaymentButtonOptions',
-              settingValue: JSON.stringify({ text: 'Pay & Subscribe' }),
+              settingValue: JSON.stringify({ text: data.buttonText || 'Pay & Subscribe' }),
             },
             {
               settingName: 'hostedPaymentPaymentOptions',
@@ -175,9 +257,22 @@ export class AuthorizeNetService {
           ],
         },
       },
-    };
+    });
 
-    const parsed = await this.postGatewayRequest(config.apiHostname, payload);
+    let parsed = await this.postGatewayRequest(config.apiHostname, buildPayload(config));
+    // If custom manager credentials belong to the alternate Authorize.Net env, retry cleanly once
+    if (
+      data.credentials &&
+      parsed?.messages?.resultCode !== 'Ok' &&
+      parsed?.messages?.message?.[0]?.code === 'E00007'
+    ) {
+      config = this.buildConfigFromCredentials({
+        ...data.credentials,
+        environment: config.isSandbox ? 'production' : 'sandbox',
+      });
+      parsed = await this.postGatewayRequest(config.apiHostname, buildPayload(config));
+    }
+
     const resultCode = parsed?.messages?.resultCode;
     const gatewayMsg = parsed?.messages?.message?.[0]?.text;
 
@@ -279,7 +374,11 @@ export class AuthorizeNetService {
   /**
    * Verifies transaction approval status and amount directly with Authorize.Net.
    */
-  async verifyTransaction(transactionId: string, expectedMinAmount?: number): Promise<AuthorizeNetVerificationResult> {
+  async verifyTransaction(
+    transactionId: string,
+    expectedMinAmount?: number,
+    credentials?: AuthorizeNetCredentialsOverride
+  ): Promise<AuthorizeNetVerificationResult> {
     const cleanTxId = (transactionId || '').trim();
     if (
       !cleanTxId ||
@@ -295,19 +394,30 @@ export class AuthorizeNetService {
       };
     }
 
-    const config = this.getConfig();
-    const payload = {
+    let config = credentials ? this.buildConfigFromCredentials(credentials) : this.getConfig();
+    const buildVerifyPayload = (cfg: ReturnType<AuthorizeNetService['getConfig']>) => ({
       getTransactionDetailsRequest: {
         merchantAuthentication: {
-          name: config.apiLoginId,
-          transactionKey: config.transactionKey,
+          name: cfg.apiLoginId,
+          transactionKey: cfg.transactionKey,
         },
         transId: cleanTxId,
       },
-    };
+    });
 
     try {
-      const parsed = await this.postGatewayRequest(config.apiHostname, payload);
+      let parsed = await this.postGatewayRequest(config.apiHostname, buildVerifyPayload(config));
+      if (
+        credentials &&
+        parsed?.messages?.resultCode !== 'Ok' &&
+        parsed?.messages?.message?.[0]?.code === 'E00007'
+      ) {
+        config = this.buildConfigFromCredentials({
+          ...credentials,
+          environment: config.isSandbox ? 'production' : 'sandbox',
+        });
+        parsed = await this.postGatewayRequest(config.apiHostname, buildVerifyPayload(config));
+      }
       const messages = parsed?.messages || {};
 
       if (messages.resultCode !== 'Ok' || !parsed?.transaction) {

@@ -1,6 +1,7 @@
 import prisma from '../config/database';
 import { encrypt, decrypt } from '../utils/crypto';
 import { AppError } from '../utils/appError';
+import { authorizeNetService } from './authorizeNet.service';
 
 export class IntegrationService {
   /**
@@ -234,11 +235,10 @@ export class IntegrationService {
         return { success: false, message: `Stripe connection failed: ${error.message}` };
       }
     } else if (provider === 'AUTHORIZE_NET') {
-      if (credentials.accountSid.length > 5 && rawToken.length > 5) {
-        return { success: true, message: 'Authorize.Net verification successful! API Login ID & Transaction Key match sandbox validation.' };
-      } else {
-        return { success: false, message: 'Invalid Authorize.Net credentials length. Please check inputs.' };
-      }
+      return authorizeNetService.testMerchantCredentials({
+        apiLoginId: credentials.accountSid,
+        transactionKey: rawToken,
+      });
     } else if (provider === 'RAZORPAY') {
       try {
         const authHeader = Buffer.from(`${credentials.accountSid}:${rawToken}`).toString('base64');

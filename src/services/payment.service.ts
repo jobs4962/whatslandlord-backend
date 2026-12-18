@@ -8,158 +8,220 @@ import { getNewYorkDateStr } from './billingAutomation.service';
 import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter';
 
 
-export class PaymentService {
-  /**
-   * Get active payment gateway configuration for a specific property or company fallback
-   */
-  async getActiveGateway(companyId?: string, propertyId?: string, user?: any) {
-    let resolvedPropertyId = propertyId;
+type SupportedPaymentProvider = 'RAZORPAY' | 'STRIPE' | 'AUTHORIZE_NET';
 
-    // If tenant user and propertyId not specified, resolve from tenant's assigned property
-    if (!resolvedPropertyId && (user?.roleName === 'Tenant' || user?.role === 'Tenant') && user?.email) {
+export class PaymentService {
+  private async resolveTenantContext(companyId?: string, propertyId?: string, user?: any) {
+    let resolvedCompanyId = companyId;
+    let resolvedPropertyId = propertyId;
+    let tenantRecord: any = null;
+
+    const role = user?.roleName || user?.role;
+    if ((role === 'Tenant' || !resolvedPropertyId) && user?.email) {
       try {
-        const tenant = await prisma.tenant.findFirst({
-          where: { email: user.email },
+        tenantRecord = await prisma.tenant.findFirst({
+          where: {
+            email: user.email,
+            ...(resolvedCompanyId ? { companyId: resolvedCompanyId } : {}),
+          },
           include: { unit: true },
         });
-        if ((tenant as any)?.propertyId) {
-          resolvedPropertyId = (tenant as any).propertyId;
-        } else if (tenant?.unit?.propertyId) {
-          resolvedPropertyId = tenant.unit.propertyId;
+        if (!resolvedCompanyId && tenantRecord?.companyId) {
+          resolvedCompanyId = tenantRecord.companyId;
+        }
+        if (!resolvedPropertyId) {
+          if (tenantRecord?.propertyId) {
+            resolvedPropertyId = tenantRecord.propertyId;
+          } else if (tenantRecord?.unit?.propertyId) {
+            resolvedPropertyId = tenantRecord.unit.propertyId;
+          }
         }
       } catch (err) {
-        console.error('Failed to auto-resolve tenant property for gateway:', err);
+        console.error('Failed to resolve tenant context for gateway:', err);
       }
     }
 
-    // 1. Property-specific Gateway (1st Priority)
+    let propertyRecord: any = null;
     if (resolvedPropertyId) {
-      const property: any = await prisma.property.findUnique({
-        where: { id: resolvedPropertyId },
+      propertyRecord = await prisma.property.findFirst({
+        where: {
+          id: resolvedPropertyId,
+          ...(resolvedCompanyId ? { companyId: resolvedCompanyId } : {}),
+        },
       });
-
-      if (
-        property &&
-        property.paymentProvider &&
-        property.paymentProvider !== 'COMPANY_DEFAULT' &&
-        property.paymentStatus === 'Active' &&
-        property.paymentAccountId
-      ) {
-        if (property.paymentProvider === 'RAZORPAY') {
-          return {
-            provider: 'RAZORPAY',
-            keyId: property.paymentAccountId,
-            source: 'PROPERTY',
-            propertyId: property.id,
-            propertyName: property.name,
-          };
-        }
-        if (property.paymentProvider === 'STRIPE') {
-          return {
-            provider: 'STRIPE',
-            publishableKey: property.paymentAccountId,
-            source: 'PROPERTY',
-            propertyId: property.id,
-            propertyName: property.name,
-          };
-        }
-        if (property.paymentProvider === 'AUTHORIZE_NET') {
-          return {
-            provider: 'AUTHORIZE_NET',
-            apiLoginId: property.paymentAccountId,
-            source: 'PROPERTY',
-            propertyId: property.id,
-            propertyName: property.name,
-          };
-        }
-      }
     }
 
-    // 2. Company-level Gateway (Option 2 Fallback)
-    if (companyId) {
-      const integrations = await prisma.companyIntegration.findMany({
-        where: { companyId, status: 'Active' },
-      });
-
-      const razorpay = integrations.find((i: any) => i.provider === 'RAZORPAY');
-      if (razorpay && razorpay.accountSid) {
-        return {
-          provider: 'RAZORPAY',
-          keyId: razorpay.accountSid,
-          source: 'COMPANY',
-        };
-      }
-
-      const stripe = integrations.find((i: any) => i.provider === 'STRIPE');
-      if (stripe && stripe.accountSid) {
-        return {
-          provider: 'STRIPE',
-          publishableKey: stripe.accountSid,
-          source: 'COMPANY',
-        };
-      }
-
-      const authorizeNet = integrations.find((i: any) => i.provider === 'AUTHORIZE_NET');
-      if (authorizeNet && authorizeNet.accountSid) {
-        return {
-          provider: 'AUTHORIZE_NET',
-          apiLoginId: authorizeNet.accountSid,
-          source: 'COMPANY',
-        };
-      }
-    }
-
-    return { provider: 'MANUAL', options: ['ACH', 'Credit Card', 'Debit Card'], source: 'DEFAULT' };
+    return {
+      companyId: resolvedCompanyId,
+      propertyId: propertyRecord?.id || resolvedPropertyId,
+      property: propertyRecord,
+      tenant: tenantRecord,
+    };
   }
 
-  /**
-   * Create Razorpay Order via live Razorpay API (with property credentials or company fallback)
-   */
-  async createRazorpayOrder(amount: number, currency: string = 'USD', companyId?: string, propertyId?: string) {
-    let keyId = process.env.RAZORPAY_KEY_ID || '';
-    let keySecret = process.env.RAZORPAY_KEY_SECRET || '';
+  private async resolveProviderCredentials(
+    provider: SupportedPaymentProvider,
+    companyId?: string,
+    propertyId?: string,
+    user?: any
+  ): Promise<{
+    provider: SupportedPaymentProvider;
+    publicKey: string;
+    secretKey: string;
+    source: 'PROPERTY' | 'COMPANY';
+    companyId?: string;
+    propertyId?: string;
+    propertyName?: string;
+  }> {
+    const ctx = await this.resolveTenantContext(companyId, propertyId, user);
+    const prop = ctx.property;
 
-    // Check Property first
-    if (propertyId) {
-      const prop: any = await prisma.property.findUnique({ where: { id: propertyId } });
+    // 1. Property-level custom gateway (if configured & not COMPANY_DEFAULT)
+    if (prop && prop.paymentProvider && prop.paymentProvider !== 'COMPANY_DEFAULT') {
       if (
-        prop &&
-        prop.paymentProvider === 'RAZORPAY' &&
+        prop.paymentProvider === provider &&
         prop.paymentStatus === 'Active' &&
         prop.paymentAccountId &&
         prop.encryptedPaymentToken &&
         prop.paymentTokenIv
       ) {
-        keyId = prop.paymentAccountId;
         try {
-          keySecret = decrypt(prop.encryptedPaymentToken, prop.paymentTokenIv);
-        } catch (e) {
-          console.error('Failed to decrypt Property Razorpay Secret', e);
+          const secretKey = decrypt(prop.encryptedPaymentToken, prop.paymentTokenIv);
+          if (secretKey) {
+            return {
+              provider,
+              publicKey: prop.paymentAccountId,
+              secretKey,
+              source: 'PROPERTY',
+              companyId: prop.companyId || ctx.companyId,
+              propertyId: prop.id,
+              propertyName: prop.name,
+            };
+          }
+        } catch (err) {
+          console.error(`Failed to decrypt Property ${provider} secret:`, err);
         }
       }
+      throw new AppError(
+        `${provider.replace('_', '.')} is not active or configured for this property.`,
+        400,
+        'GATEWAY_NOT_CONFIGURED'
+      );
     }
 
-    // Fallback to Company Integration
-    if ((!keyId || !keySecret) && companyId) {
+    // 2. Company-level integration (strictly scoped to companyId, ZERO .env fallback)
+    if (ctx.companyId) {
       const integration = await prisma.companyIntegration.findFirst({
-        where: { companyId, provider: 'RAZORPAY', status: 'Active' },
+        where: { companyId: ctx.companyId, provider, status: 'Active' },
       });
       if (integration && integration.accountSid && integration.encryptedAuthToken && integration.encryptionIv) {
-        keyId = integration.accountSid;
         try {
-          keySecret = decrypt(integration.encryptedAuthToken, integration.encryptionIv);
-        } catch (e) {
-          console.error('Failed to decrypt Razorpay Key Secret', e);
+          const secretKey = decrypt(integration.encryptedAuthToken, integration.encryptionIv);
+          if (secretKey) {
+            return {
+              provider,
+              publicKey: integration.accountSid,
+              secretKey,
+              source: 'COMPANY',
+              companyId: ctx.companyId,
+              propertyId: ctx.propertyId,
+              propertyName: prop?.name,
+            };
+          }
+        } catch (err) {
+          console.error(`Failed to decrypt Company ${provider} secret:`, err);
         }
       }
     }
 
-    if (!keyId || !keySecret) {
-      throw new AppError('Razorpay credentials not configured for this property or company.', 400, 'GATEWAY_ERROR');
+    throw new AppError(
+      `${provider.replace('_', '.')} gateway is not configured or active for your property manager.`,
+      400,
+      'GATEWAY_NOT_CONFIGURED'
+    );
+  }
+
+  /**
+   * Get active payment gateway configuration(s) for a specific property or company (NO .env/mock fallback)
+   */
+  async getActiveGateway(companyId?: string, propertyId?: string, user?: any) {
+    const ctx = await this.resolveTenantContext(companyId, propertyId, user);
+    const property = ctx.property;
+
+    // 1. Property-specific Gateway override
+    if (property && property.paymentProvider && property.paymentProvider !== 'COMPANY_DEFAULT') {
+      if (
+        property.paymentStatus === 'Active' &&
+        property.paymentAccountId &&
+        property.encryptedPaymentToken &&
+        property.paymentTokenIv &&
+        ['RAZORPAY', 'STRIPE', 'AUTHORIZE_NET'].includes(property.paymentProvider)
+      ) {
+        const provider = property.paymentProvider as SupportedPaymentProvider;
+        const entry = {
+          provider,
+          source: 'PROPERTY' as const,
+          propertyId: property.id,
+          propertyName: property.name,
+          ...(provider === 'RAZORPAY' ? { keyId: property.paymentAccountId } : {}),
+          ...(provider === 'STRIPE' ? { publishableKey: property.paymentAccountId } : {}),
+          ...(provider === 'AUTHORIZE_NET' ? { apiLoginId: property.paymentAccountId } : {}),
+        };
+        return {
+          ...entry,
+          availableGateways: [entry],
+        };
+      }
+      return { provider: 'NONE', availableGateways: [], source: 'NONE' };
     }
 
+    // 2. Company-level Active Payment Integrations (supports 1, 2, or all 3 active gateways)
+    if (ctx.companyId) {
+      const integrations = await prisma.companyIntegration.findMany({
+        where: {
+          companyId: ctx.companyId,
+          status: 'Active',
+          provider: { in: ['AUTHORIZE_NET', 'STRIPE', 'RAZORPAY'] },
+        },
+      });
+
+      const availableGateways = integrations
+        .filter((i: any) => i.accountSid && i.encryptedAuthToken && i.encryptionIv)
+        .map((i: any) => {
+          const provider = i.provider as SupportedPaymentProvider;
+          return {
+            provider,
+            source: 'COMPANY' as const,
+            propertyId: property?.id,
+            propertyName: property?.name,
+            ...(provider === 'RAZORPAY' ? { keyId: i.accountSid } : {}),
+            ...(provider === 'STRIPE' ? { publishableKey: i.accountSid } : {}),
+            ...(provider === 'AUTHORIZE_NET' ? { apiLoginId: i.accountSid } : {}),
+          };
+        });
+
+      if (availableGateways.length > 0) {
+        return {
+          ...availableGateways[0],
+          availableGateways,
+        };
+      }
+    }
+
+    return { provider: 'NONE', availableGateways: [], source: 'NONE' };
+  }
+
+  /**
+   * Create Razorpay Order via live Razorpay API using strictly Property or Company credentials (NO .env fallback)
+   */
+  async createRazorpayOrder(amount: number, currency: string = 'USD', companyId?: string, propertyId?: string, user?: any) {
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new AppError('Valid payment amount is required.', 400, 'VALIDATION_ERROR');
+    }
+
+    const creds = await this.resolveProviderCredentials('RAZORPAY', companyId, propertyId, user);
     const amountInPaise = Math.round(amount * 100);
-    const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+    const authHeader = Buffer.from(`${creds.publicKey}:${creds.secretKey}`).toString('base64');
 
     const res = await fetch('https://api.razorpay.com/v1/orders', {
       method: 'POST',
@@ -184,12 +246,12 @@ export class PaymentService {
       orderId: order.id,
       amount: order.amount,
       currency: order.currency,
-      keyId,
+      keyId: creds.publicKey,
     };
   }
 
   /**
-   * Verify Razorpay Payment Signature and process DB payment
+   * Verify Razorpay Payment Signature (mandatory) and save DB payment only on valid verification
    */
   async verifyRazorpayPayment(data: {
     razorpayOrderId: string;
@@ -201,56 +263,235 @@ export class PaymentService {
     userEmail?: string;
     userRole?: string;
   }) {
-    let keySecret = process.env.RAZORPAY_KEY_SECRET || '';
-
-    // Check Property first
-    if (data.propertyId) {
-      const prop: any = await prisma.property.findUnique({ where: { id: data.propertyId } });
-      if (
-        prop &&
-        prop.paymentProvider === 'RAZORPAY' &&
-        prop.paymentStatus === 'Active' &&
-        prop.encryptedPaymentToken &&
-        prop.paymentTokenIv
-      ) {
-        try {
-          keySecret = decrypt(prop.encryptedPaymentToken, prop.paymentTokenIv);
-        } catch (e) {
-          console.error('Failed to decrypt Property Razorpay Secret for verification', e);
-        }
-      }
+    if (!data.razorpayOrderId || !data.razorpayPaymentId || !data.razorpaySignature) {
+      throw new AppError('Missing Razorpay payment verification parameters.', 400, 'SIGNATURE_INVALID');
     }
 
-    // Fallback to Company
-    if (!keySecret && data.companyId) {
-      const integration = await prisma.companyIntegration.findFirst({
-        where: { companyId: data.companyId, provider: 'RAZORPAY', status: 'Active' },
-      });
-      if (integration && integration.encryptedAuthToken && integration.encryptionIv) {
-        try {
-          keySecret = decrypt(integration.encryptedAuthToken, integration.encryptionIv);
-        } catch (e) {
-          console.error('Failed to decrypt Razorpay Key Secret for verification', e);
-        }
-      }
-    }
+    const creds = await this.resolveProviderCredentials('RAZORPAY', data.companyId, data.propertyId, {
+      email: data.userEmail,
+      roleName: data.userRole,
+    });
 
-    if (keySecret) {
-      const expectedSignature = crypto
-        .createHmac('sha256', keySecret)
-        .update(`${data.razorpayOrderId}|${data.razorpayPaymentId}`)
-        .digest('hex');
+    const expectedSignature = crypto
+      .createHmac('sha256', creds.secretKey)
+      .update(`${data.razorpayOrderId}|${data.razorpayPaymentId}`)
+      .digest('hex');
 
-      if (expectedSignature !== data.razorpaySignature) {
-        throw new AppError('Invalid Razorpay signature. Transaction failed.', 400, 'SIGNATURE_INVALID');
-      }
+    if (expectedSignature !== data.razorpaySignature) {
+      throw new AppError('Invalid Razorpay signature. Transaction failed.', 400, 'SIGNATURE_INVALID');
     }
 
     return this.processPayment({
       amount: data.amount,
-      paymentMethod: 'Razorpay',
-      referenceNumber: data.razorpayPaymentId,
-      companyId: data.companyId,
+      paymentMethod: 'CreditCard',
+      referenceNumber: `RAZORPAY-${data.razorpayPaymentId}`,
+      createdBy: 'Tenant Portal (Razorpay)',
+      gatewayVerified: true,
+      companyId: creds.companyId || data.companyId,
+      propertyId: creds.propertyId || data.propertyId,
+      userEmail: data.userEmail,
+      userRole: data.userRole,
+    });
+  }
+
+  /**
+   * Create Stripe Checkout Session using strictly Property or Company credentials (NO .env fallback)
+   */
+  async createStripeCheckoutSession(data: {
+    amount: number;
+    companyId?: string;
+    propertyId?: string;
+    user?: any;
+    successUrl: string;
+    cancelUrl: string;
+  }) {
+    if (!Number.isFinite(data.amount) || data.amount <= 0) {
+      throw new AppError('Valid payment amount is required.', 400, 'VALIDATION_ERROR');
+    }
+
+    const creds = await this.resolveProviderCredentials('STRIPE', data.companyId, data.propertyId, data.user);
+    const unitAmount = Math.round(Number(data.amount) * 100);
+    const label = creds.propertyName ? `Rent Payment - ${creds.propertyName}` : 'Rent Payment';
+
+    const params = new URLSearchParams();
+    params.append('mode', 'payment');
+    params.append('payment_method_types[0]', 'card');
+    params.append('line_items[0][price_data][currency]', 'usd');
+    params.append('line_items[0][price_data][unit_amount]', String(unitAmount));
+    params.append('line_items[0][price_data][product_data][name]', label);
+    params.append('line_items[0][quantity]', '1');
+    params.append('success_url', data.successUrl);
+    params.append('cancel_url', data.cancelUrl);
+    if (data.user?.email) {
+      params.append('customer_email', data.user.email);
+    }
+
+    const res = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${creds.secretKey}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: params.toString(),
+    });
+
+    const session: any = await res.json().catch(() => ({}));
+    if (!res.ok || !session?.id || !session?.url) {
+      throw new AppError(session?.error?.message || 'Failed to initiate Stripe checkout session.', 400, 'STRIPE_SESSION_FAILED');
+    }
+
+    return {
+      sessionId: session.id,
+      url: session.url,
+      publishableKey: creds.publicKey,
+    };
+  }
+
+  /**
+   * Verify Stripe Checkout Session with Stripe API before recording RentPayment
+   */
+  async verifyStripeSession(data: {
+    sessionId: string;
+    companyId?: string;
+    propertyId?: string;
+    userEmail?: string;
+    userRole?: string;
+  }) {
+    const cleanId = (data.sessionId || '').trim();
+    if (!cleanId) {
+      throw new AppError('Stripe checkout session ID is required.', 400, 'VALIDATION_ERROR');
+    }
+
+    const creds = await this.resolveProviderCredentials('STRIPE', data.companyId, data.propertyId, {
+      email: data.userEmail,
+      roleName: data.userRole,
+    });
+
+    const res = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(cleanId)}`, {
+      method: 'GET',
+      headers: {
+        'Authorization': `Bearer ${creds.secretKey}`,
+      },
+    });
+
+    const session: any = await res.json().catch(() => ({}));
+    if (!res.ok || !session?.id) {
+      throw new AppError(session?.error?.message || 'Failed to verify Stripe session.', 400, 'STRIPE_VERIFY_FAILED');
+    }
+
+    if (session.payment_status !== 'paid') {
+      throw new AppError('Stripe payment has not been completed or paid.', 400, 'PAYMENT_NOT_PAID');
+    }
+
+    const verifiedAmount = Math.round(((Number(session.amount_total) || 0) / 100) * 100) / 100;
+    const stripeTxId = typeof session.payment_intent === 'string' && session.payment_intent
+      ? session.payment_intent
+      : session.id;
+
+    return this.processPayment({
+      amount: verifiedAmount,
+      paymentMethod: 'CreditCard',
+      referenceNumber: `STRIPE-${stripeTxId}`,
+      createdBy: 'Tenant Portal (Stripe)',
+      gatewayVerified: true,
+      companyId: creds.companyId || data.companyId,
+      propertyId: creds.propertyId || data.propertyId,
+      userEmail: data.userEmail,
+      userRole: data.userRole,
+    });
+  }
+
+  /**
+   * Generate Authorize.Net Accept Hosted Token using Property or Company credentials (NO .env fallback)
+   */
+  async createAuthorizeNetHostedToken(data: {
+    amount: number;
+    companyId?: string;
+    propertyId?: string;
+    user?: any;
+    platform?: string;
+    requestOrigin?: string;
+    backendOrigin?: string;
+    apiPrefix?: string;
+  }) {
+    if (!Number.isFinite(data.amount) || data.amount <= 0) {
+      throw new AppError('Valid payment amount is required.', 400, 'VALIDATION_ERROR');
+    }
+
+    const creds = await this.resolveProviderCredentials('AUTHORIZE_NET', data.companyId, data.propertyId, data.user);
+    const isMobile = data.platform === 'mobile';
+    const apiPrefix = data.apiPrefix || '/api/v1';
+    const useBackendCommunicator = isMobile || (!process.env.FRONTEND_URL && !data.requestOrigin);
+
+    const hosted = await authorizeNetService.getHostedPaymentToken({
+      amount: Number(data.amount),
+      planName: creds.propertyName || 'Rent Payment',
+      description: creds.propertyName ? `Rent Payment - ${creds.propertyName}` : 'Monthly Rent Payment',
+      buttonText: 'Pay Rent Now',
+      returnBaseUrl: process.env.FRONTEND_URL || data.requestOrigin,
+      credentials: {
+        apiLoginId: creds.publicKey,
+        transactionKey: creds.secretKey,
+      },
+      ...(useBackendCommunicator && data.backendOrigin
+        ? {
+            communicatorUrl: `${data.backendOrigin}${apiPrefix}/auth/iframe-communicator`,
+            returnUrl: `${data.backendOrigin}${apiPrefix}/auth/hosted-return?action=return`,
+            cancelUrl: `${data.backendOrigin}${apiPrefix}/auth/hosted-return?action=cancel`,
+          }
+        : {}),
+    });
+
+    return {
+      token: hosted.token,
+      hostedUrl: hosted.hostedUrl,
+      environment: hosted.environment,
+      apiLoginId: creds.publicKey,
+    };
+  }
+
+  /**
+   * Verify Authorize.Net transaction with merchant's own credentials before recording RentPayment
+   */
+  async verifyAuthorizeNetPayment(data: {
+    transactionId: string;
+    amount: number;
+    companyId?: string;
+    propertyId?: string;
+    userEmail?: string;
+    userRole?: string;
+  }) {
+    const cleanTxId = (data.transactionId || '').trim();
+    if (!cleanTxId) {
+      throw new AppError('Authorize.Net transaction ID is required.', 400, 'VALIDATION_ERROR');
+    }
+
+    const creds = await this.resolveProviderCredentials('AUTHORIZE_NET', data.companyId, data.propertyId, {
+      email: data.userEmail,
+      roleName: data.userRole,
+    });
+
+    const verifyResult = await authorizeNetService.verifyTransaction(
+      cleanTxId,
+      data.amount > 0 ? data.amount : undefined,
+      {
+        apiLoginId: creds.publicKey,
+        transactionKey: creds.secretKey,
+      }
+    );
+
+    if (!verifyResult.success) {
+      throw new AppError(`Payment verification failed: ${verifyResult.message}`, 400, 'PAYMENT_FAILED');
+    }
+
+    return this.processPayment({
+      amount: verifyResult.amount || data.amount,
+      paymentMethod: 'CreditCard',
+      referenceNumber: `AUTHNET-${cleanTxId}`,
+      createdBy: 'Tenant Portal (Authorize.Net)',
+      gatewayVerified: true,
+      companyId: creds.companyId || data.companyId,
+      propertyId: creds.propertyId || data.propertyId,
       userEmail: data.userEmail,
       userRole: data.userRole,
     });
@@ -368,18 +609,23 @@ export class PaymentService {
     let unitId = data.unitId;
     let leaseId = data.leaseId;
 
-    // 1. Verify tenant exists or find first tenant
+    // 1. Verify tenant exists (strictly isolated to companyId)
     let tenant = null;
     if (data.userRole === 'Tenant' && data.userEmail) {
-      tenant = await prisma.tenant.findFirst({
-        where: { email: data.userEmail },
-      });
-      
-      // Ensure online gateway is configured for Tenant direct payment
-      const activeGateway = await this.getActiveGateway(data.companyId, propertyId || (tenant as any)?.propertyId || (tenant as any)?.unit?.propertyId, { roleName: 'Tenant', email: data.userEmail });
-      if (!activeGateway || activeGateway.provider === 'MANUAL' || activeGateway.provider === 'COMPANY_DEFAULT') {
-        throw new AppError('Online payment gateway is not configured yet. Please contact your property manager to enable online payments.', 400, 'GATEWAY_NOT_CONFIGURED');
+      if (!data.gatewayVerified) {
+        throw new AppError(
+          'Tenants must complete rent payment through an active verified online payment gateway.',
+          403,
+          'GATEWAY_VERIFICATION_REQUIRED'
+        );
       }
+      tenant = await prisma.tenant.findFirst({
+        where: {
+          email: data.userEmail,
+          ...(data.companyId ? { companyId: data.companyId } : {}),
+        },
+        include: { unit: true },
+      });
     }
 
     if (tenant) {
@@ -424,13 +670,13 @@ export class PaymentService {
       }
     }
 
-    // 3. Ensure unitId points to a REAL Unit record
+    // 3. Ensure unitId points to a REAL Unit record within the same company
     let unit = unitId ? await prisma.unit.findUnique({ where: { id: unitId } }) : null;
     if (!unit && propertyId) {
       unit = await prisma.unit.findFirst({ where: { propertyId } });
     }
-    if (!unit) {
-      unit = await prisma.unit.findFirst();
+    if (!unit && data.companyId) {
+      unit = await prisma.unit.findFirst({ where: { property: { companyId: data.companyId } } });
     }
     if (unit) {
       unitId = unit.id;
@@ -491,11 +737,20 @@ export class PaymentService {
       const createdByValue = data.createdBy || (data.userRole === 'Tenant' ? 'Tenant Portal' : 'Manager');
 
       // Sanitize paymentMethod and status into strictly valid Prisma enums
+      const validEnums = ['ACH', 'CreditCard', 'DebitCard', 'BankTransfer', 'WireTransfer', 'Cash', 'Check', 'MoneyOrder', 'Zelle', 'Offline', 'Offline_Partial'];
       let normalizedMethod = data.paymentMethod || 'ACH';
       if (normalizedMethod === 'Offline (Partial)' || normalizedMethod === 'Offline_Partial') {
         normalizedMethod = 'Offline_Partial';
       } else if (normalizedMethod === 'Offline') {
         normalizedMethod = 'Offline';
+      } else if (normalizedMethod === 'Credit Card') {
+        normalizedMethod = 'CreditCard';
+      } else if (normalizedMethod === 'Debit Card') {
+        normalizedMethod = 'DebitCard';
+      } else if (normalizedMethod === 'Bank Transfer') {
+        normalizedMethod = 'BankTransfer';
+      } else if (!validEnums.includes(normalizedMethod)) {
+        normalizedMethod = 'CreditCard';
       }
 
       let normalizedStatus: 'Paid' | 'PartiallyPaid' = 'Paid';
