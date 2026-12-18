@@ -2,12 +2,17 @@ import prisma from '../config/database';
 import { AppError } from './appError';
 import { getSoftDeletedSets, isDeletedUnitRecord } from './restoreBinFilter';
 
+export const EXTRA_PROPERTY_MONTHLY_RATE = 1;
+export const TIER4_MAX_LIMIT = 200;
+
 export interface CompanyUsageSummary {
   currentProperties: number;
   currentUnits: number;
   maxProperties: number;
   maxUnits: number;
   isTier4: boolean;
+  extraProperties: number;
+  overageRatePerProperty: number;
   includedUnits: number;
   extraUnits: number;
   overageRatePerUnit: number;
@@ -17,6 +22,52 @@ export interface CompanyUsageSummary {
 }
 
 export const roundCents = (val: number): number => Math.round((Number(val) || 0) * 100) / 100;
+
+export function isTier4PlanName(planName?: string | null): boolean {
+  const lower = String(planName || '').trim().toLowerCase();
+  return lower.includes('tier 4') || lower.includes('tier-4') || lower.includes('tier4');
+}
+
+export function resolveEffectiveCompanyCaps(
+  company: { planName?: string | null; maxProperties?: number | null; maxUnits?: number | null },
+  matchingPlan?: { maxProperties?: number | null; maxUnits?: number | null } | null
+): { maxProperties: number; maxUnits: number; isTier4: boolean } {
+  const isTier4 = isTier4PlanName(company.planName);
+  let maxProperties = company.maxProperties ?? matchingPlan?.maxProperties ?? 999999;
+  let maxUnits = company.maxUnits ?? matchingPlan?.maxUnits ?? 999999;
+
+  if (isTier4) {
+    // Normalize legacy Unlimited / 100-unit Tier 4 records to the updated 200/200 cap
+    if (maxProperties >= 999999) {
+      maxProperties =
+        matchingPlan?.maxProperties && matchingPlan.maxProperties < 999999
+          ? matchingPlan.maxProperties
+          : TIER4_MAX_LIMIT;
+    }
+    if (maxUnits >= 999999 || maxUnits === 100) {
+      maxUnits =
+        matchingPlan?.maxUnits && matchingPlan.maxUnits < 999999 && matchingPlan.maxUnits !== 100
+          ? matchingPlan.maxUnits
+          : TIER4_MAX_LIMIT;
+    }
+  }
+
+  return { maxProperties, maxUnits, isTier4 };
+}
+
+export function calculateExtraPropertyCharge(
+  currentProperties: number,
+  maxProperties: number
+): { extraProperties: number; monthlyOverageAmount: number } {
+  if (!maxProperties || maxProperties >= 999999) {
+    return { extraProperties: 0, monthlyOverageAmount: 0 };
+  }
+  const extraProperties = Math.max(0, Number(currentProperties || 0) - maxProperties);
+  return {
+    extraProperties,
+    monthlyOverageAmount: roundCents(extraProperties * EXTRA_PROPERTY_MONTHLY_RATE),
+  };
+}
 
 export async function countCompanyActiveProperties(companyId: string): Promise<number> {
   return prisma.property.count({
@@ -63,11 +114,6 @@ export async function findMatchingSaaSPlan(planName?: string | null) {
   );
 }
 
-export function isTier4PlanName(planName?: string | null): boolean {
-  const lower = String(planName || '').trim().toLowerCase();
-  return lower.includes('tier 4') || lower.includes('tier-4') || lower.includes('tier4');
-}
-
 export async function getCompanyUsageSummary(companyId: string): Promise<CompanyUsageSummary | null> {
   const company = await prisma.company.findUnique({ where: { id: companyId } });
   if (!company) return null;
@@ -78,15 +124,8 @@ export async function getCompanyUsageSummary(companyId: string): Promise<Company
     findMatchingSaaSPlan(company.planName),
   ]);
 
-  const overageRatePerUnit = Number((matchingPlan as any)?.overagePricePerUnit ?? 0);
-  const isTier4 = isTier4PlanName(company.planName) || overageRatePerUnit > 0;
-  const effectiveOverageRate = isTier4 ? (overageRatePerUnit > 0 ? overageRatePerUnit : 0.5) : 0;
-
-  const maxProperties = company.maxProperties ?? 999999;
-  const maxUnits = company.maxUnits ?? 999999;
-  const includedUnits = isTier4 ? (maxUnits < 999999 ? maxUnits : 100) : maxUnits;
-  const extraUnits = isTier4 ? Math.max(0, currentUnits - includedUnits) : 0;
-  const monthlyOverageAmount = isTier4 ? roundCents(extraUnits * effectiveOverageRate) : 0;
+  const { maxProperties, maxUnits, isTier4 } = resolveEffectiveCompanyCaps(company, matchingPlan);
+  const { extraProperties, monthlyOverageAmount } = calculateExtraPropertyCharge(currentProperties, maxProperties);
 
   return {
     currentProperties,
@@ -94,9 +133,11 @@ export async function getCompanyUsageSummary(companyId: string): Promise<Company
     maxProperties,
     maxUnits,
     isTier4,
-    includedUnits,
-    extraUnits,
-    overageRatePerUnit: effectiveOverageRate,
+    extraProperties,
+    overageRatePerProperty: EXTRA_PROPERTY_MONTHLY_RATE,
+    includedUnits: maxUnits,
+    extraUnits: 0,
+    overageRatePerUnit: 0,
     monthlyOverageAmount,
     planName: company.planName,
     planType: company.planType,
@@ -108,14 +149,18 @@ export async function assertPropertyLimit(companyId: string | undefined, addCoun
   const company = await prisma.company.findUnique({ where: { id: companyId } });
   if (!company) return;
 
-  const maxLimit = company.maxProperties ?? 999999;
+  const matchingPlan = isTier4PlanName(company.planName) ? await findMatchingSaaSPlan(company.planName) : null;
+  const { maxProperties: maxLimit, isTier4 } = resolveEffectiveCompanyCaps(company, matchingPlan);
   if (maxLimit >= 999999) return;
 
   const currentCount = await countCompanyActiveProperties(companyId);
   if (currentCount + addCount > maxLimit) {
     const noun = addCount > 1 ? `adding ${addCount} properties (current: ${currentCount})` : `creating more (${currentCount}/${maxLimit})`;
+    const cta = isTier4
+      ? `Any portfolio above ${maxLimit} properties/units — please email us at sales@whatslandlord.com.`
+      : 'Please upgrade your subscription plan.';
     throw new AppError(
-      `Property creation limit reached! Your plan (${company.planName}) permits up to ${maxLimit} properties, and ${noun} exceeds this limit. Please upgrade your subscription plan.`,
+      `Property creation limit reached! Your plan (${company.planName}) permits up to ${maxLimit} properties, and ${noun} exceeds this limit. ${cta}`,
       403,
       'PLAN_LIMIT_EXCEEDED'
     );
@@ -136,31 +181,26 @@ export async function assertUnitLimit(
 
   const [currentUnits, matchingPlan] = await Promise.all([
     countCompanyActiveUnits(companyId),
-    findMatchingSaaSPlan(company.planName),
+    isTier4PlanName(company.planName) ? findMatchingSaaSPlan(company.planName) : Promise.resolve(null),
   ]);
 
-  const overageRate = Number((matchingPlan as any)?.overagePricePerUnit ?? 0);
-  const isTier4 = isTier4PlanName(company.planName) || overageRate > 0;
+  const { maxUnits: maxUnitsLimit, isTier4 } = resolveEffectiveCompanyCaps(company, matchingPlan);
 
-  if (isTier4) {
-    const included = company.maxUnits && company.maxUnits < 999999 ? company.maxUnits : 100;
-    const extraUnitsAfter = Math.max(0, currentUnits + addCount - included);
-    return { isTier4: true, currentUnits, extraUnitsAfter };
-  }
-
-  const maxUnitsLimit = company.maxUnits ?? 999999;
   if (maxUnitsLimit < 999999 && currentUnits + addCount > maxUnitsLimit) {
     const noun =
       addCount > 1
         ? `adding ${addCount} units (current: ${currentUnits})`
         : `creating more (${currentUnits}/${maxUnitsLimit})`;
+    const cta = isTier4
+      ? `Any portfolio above ${maxUnitsLimit} properties/units — please email us at sales@whatslandlord.com.`
+      : 'Please upgrade your subscription plan.';
     throw new AppError(
-      `Unit creation limit reached! Your plan (${company.planName}) permits up to ${maxUnitsLimit} units, and ${noun} exceeds this limit. Please upgrade your subscription plan.`,
+      `Unit creation limit reached! Your plan (${company.planName}) permits up to ${maxUnitsLimit} units, and ${noun} exceeds this limit. ${cta}`,
       403,
       'PLAN_LIMIT_EXCEEDED'
     );
   }
 
-  return { isTier4: false, currentUnits, extraUnitsAfter: 0 };
+  return { isTier4, currentUnits, extraUnitsAfter: 0 };
 }
 

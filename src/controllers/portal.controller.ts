@@ -1511,13 +1511,12 @@ export class PortalController {
             }
           }
 
+          const effectiveMaxProps = usage?.maxProperties ?? company.maxProperties ?? 999999;
+          const effectiveMaxUnits = usage?.maxUnits ?? company.maxUnits ?? 999999;
           const propLabel =
-            (company.maxProperties ?? 999999) >= 999999 ? 'Unlimited Properties' : `${company.maxProperties} Properties`;
-          const unitLabel = isTier4
-            ? `${usage?.includedUnits ?? 100} Units Included (+$${(usage?.overageRatePerUnit ?? 0.5).toFixed(2)}/extra unit)`
-            : (company.maxUnits ?? 999999) >= 999999
-            ? 'Unlimited Units'
-            : `${company.maxUnits} Units`;
+            effectiveMaxProps >= 999999 ? 'Unlimited Properties' : `${effectiveMaxProps} Properties`;
+          const unitLabel =
+            effectiveMaxUnits >= 999999 ? 'Unlimited Units' : `${effectiveMaxUnits} Units`;
 
           return sendSuccess({
             res,
@@ -1531,14 +1530,16 @@ export class PortalController {
               nextInvoice: company.planEndsAt || company.trialEndsAt || null,
               usageLimit: `${propLabel} • ${unitLabel}`,
               paymentMethod: isTrial ? 'No Card Required (Free Trial)' : 'Authorize.Net Hosted Gateway',
-              maxProperties: company.maxProperties,
-              maxUnits: company.maxUnits,
+              maxProperties: effectiveMaxProps,
+              maxUnits: effectiveMaxUnits,
               currentProperties: usage?.currentProperties ?? 0,
               currentUnits: usage?.currentUnits ?? 0,
               isTier4,
-              includedUnits: usage?.includedUnits ?? company.maxUnits,
-              extraUnits: usage?.extraUnits ?? 0,
-              overageRatePerUnit: usage?.overageRatePerUnit ?? 0,
+              extraProperties: usage?.extraProperties ?? 0,
+              overageRatePerProperty: usage?.overageRatePerProperty ?? 1,
+              includedUnits: effectiveMaxUnits,
+              extraUnits: 0,
+              overageRatePerUnit: 0,
               monthlyOverageAmount: usage?.monthlyOverageAmount ?? 0,
               pendingInvoices: pendingInvoices || [],
               lastPaidAt: recentPaid?.paidDate || null,

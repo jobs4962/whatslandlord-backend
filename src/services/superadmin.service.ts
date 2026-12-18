@@ -5,7 +5,9 @@ import { getManagerCompanyId } from '../utils/companyHelper';
 import { authorizeNetService } from './authorizeNet.service';
 import { AppError } from '../utils/appError';
 import {
-  countCompanyActiveUnits,
+  TIER4_MAX_LIMIT,
+  calculateExtraPropertyCharge,
+  countCompanyActiveProperties,
   getCompanyUsageSummary,
   isTier4PlanName,
   roundCents,
@@ -149,7 +151,6 @@ export class SuperAdminService {
       data.billingCycle || data.planType
     );
     const { planName, planType, isFreeTrial, trialEndsAt, planEndsAt, maxProperties, maxUnits } = pricing;
-    const isTier4 = isTier4PlanName(planName) || (pricing.overagePricePerUnit || 0) > 0;
     let planPrice = pricing.price;
 
     // 1. Process & Verify Subscription Payment via Authorize.Net Gateway
@@ -221,7 +222,7 @@ export class SuperAdminService {
           trialEndsAt: trialEndsAt,
           planEndsAt: planEndsAt,
           graceEndsAt: !isFreeTrial && planEndsAt ? new Date(planEndsAt.getTime() + 7 * 24 * 60 * 60 * 1000) : null,
-          overageAnchorDate: isTier4 ? new Date() : null,
+          overageAnchorDate: null,
           maxProperties: maxProperties,
           maxUnits: maxUnits,
           storageUsed: '1.2 GB',
@@ -240,7 +241,7 @@ export class SuperAdminService {
           trialEndsAt: trialEndsAt,
           planEndsAt: planEndsAt,
           graceEndsAt: !isFreeTrial && planEndsAt ? new Date(planEndsAt.getTime() + 7 * 24 * 60 * 60 * 1000) : null,
-          overageAnchorDate: isTier4 ? new Date() : null,
+          overageAnchorDate: null,
           maxProperties: maxProperties,
           maxUnits: maxUnits,
         } as any,
@@ -1086,14 +1087,14 @@ export class SuperAdminService {
       },
       {
         name: 'Tier 4',
-        price: 75,
-        yearlyPrice: 600,
-        overagePricePerUnit: 0.5,
+        price: 100,
+        yearlyPrice: 900,
+        overagePricePerUnit: 0,
         billingCycle: 'Monthly / Annual',
-        maxProperties: 999999,
-        maxUnits: 100,
+        maxProperties: 200,
+        maxUnits: 200,
         features:
-          'Unlimited Properties, 100 Units Included (+$0.50/mo per unit above 100), Monthly $75 base or Yearly $50/mo ($600/yr + monthly overage), Everything in Tier 1-3, Priority Enterprise Portfolio Scale',
+          'Up to 200 Properties, Up to 200 Units, Monthly $100 or Yearly $75/mo ($900/yr), Any portfolio above 200 email sales@whatslandlord.com, Everything in Tier 1-3, Priority Enterprise Portfolio Scale',
       },
     ];
 
@@ -1111,6 +1112,36 @@ export class SuperAdminService {
         const existing = await prisma.saaSPlan.findUnique({ where: { name: def.name } }).catch(() => null);
         if (!existing) {
           await (prisma.saaSPlan.create as any)({ data: def }).catch(() => {});
+        } else if (def.name === 'Tier 4') {
+          const needsTier4Sync =
+            Number(existing.price) === 75 ||
+            Number((existing as any).yearlyPrice) === 600 ||
+            existing.maxProperties >= 999999 ||
+            existing.maxUnits === 100 ||
+            Number((existing as any).overagePricePerUnit || 0) > 0;
+          if (needsTier4Sync) {
+            await (prisma.saaSPlan.update as any)({
+              where: { name: def.name },
+              data: {
+                price: def.price,
+                yearlyPrice: def.yearlyPrice,
+                overagePricePerUnit: 0,
+                maxProperties: def.maxProperties,
+                maxUnits: def.maxUnits,
+                features: def.features,
+              },
+            }).catch(() => {});
+            await prisma.company.updateMany({
+              where: {
+                planName: { contains: 'Tier 4' },
+                OR: [{ maxProperties: { gte: 999999 } }, { maxUnits: 100 }],
+              },
+              data: {
+                maxProperties: def.maxProperties,
+                maxUnits: def.maxUnits,
+              },
+            }).catch(() => {});
+          }
         } else if ((existing as any).yearlyPrice === null || (existing as any).overagePricePerUnit === null) {
           await (prisma.saaSPlan.update as any)({
             where: { name: def.name },
@@ -1247,13 +1278,10 @@ export class SuperAdminService {
     const isYearly = pricing.planType === 'YEARLY';
     let amount = pricing.price;
     const planName = pricing.planName;
-    const isTier4 = isTier4PlanName(planName) || (pricing.overagePricePerUnit || 0) > 0;
-    if (isTier4 && !isYearly) {
-      const activeUnits = await countCompanyActiveUnits(company.id);
-      const included = pricing.maxUnits < 999999 ? pricing.maxUnits : 100;
-      const extraUnits = Math.max(0, activeUnits - included);
-      const rate = pricing.overagePricePerUnit || 0.5;
-      amount = roundCents(amount + extraUnits * rate);
+    const activeProperties = await countCompanyActiveProperties(company.id);
+    const { extraProperties, monthlyOverageAmount } = calculateExtraPropertyCharge(activeProperties, pricing.maxProperties);
+    if (!isYearly && monthlyOverageAmount > 0) {
+      amount = roundCents(amount + monthlyOverageAmount);
     }
     let gatewayTxId = (data.transactionId || '').trim();
     let authCode: string | null = null;
@@ -1404,7 +1432,7 @@ export class SuperAdminService {
         trialEndsAt: null,
         planEndsAt,
         graceEndsAt,
-        overageAnchorDate: isTier4 ? new Date() : null,
+        overageAnchorDate: extraProperties > 0 ? new Date() : null,
         status: 'Active',
         maxProperties: pricing.maxProperties,
         maxUnits: pricing.maxUnits,
@@ -1478,9 +1506,9 @@ export class SuperAdminService {
     const planType: 'FREE_TRIAL' | 'MONTHLY' | 'YEARLY' = isTrial ? 'FREE_TRIAL' : isYearly ? 'YEARLY' : 'MONTHLY';
 
     let canonicalName = matchingPlan?.name || rawName;
-    let maxProperties = matchingPlan?.maxProperties ?? (isTrial ? 10 : isTier4PlanName(rawName) ? 999999 : 10);
-    let maxUnits = matchingPlan?.maxUnits ?? (isTier4PlanName(rawName) ? 100 : 10);
-    let overagePricePerUnit = Number(matchingPlan?.overagePricePerUnit ?? (isTier4PlanName(rawName) ? 0.5 : 0));
+    let maxProperties = matchingPlan?.maxProperties ?? (isTrial ? 10 : isTier4PlanName(rawName) ? TIER4_MAX_LIMIT : 10);
+    let maxUnits = matchingPlan?.maxUnits ?? (isTier4PlanName(rawName) ? TIER4_MAX_LIMIT : 10);
+    let overagePricePerUnit = 0;
 
     let price = 0;
     if (isTrial) {
@@ -1554,9 +1582,9 @@ export class SuperAdminService {
         throw new AppError('No payment due on this invoice.', 400, 'NO_AMOUNT_DUE');
       }
       amountToCharge = roundCents(invoice.amount);
-      targetPlanName = company.planName || 'Tier 4';
+      targetPlanName = company.planName || 'Tier 1';
       targetPlanType = String(company.planType || 'MONTHLY').toUpperCase() === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
-      description = `Tier 4 Subscription Invoice (${invoice.transactionId || invoice.id}) for ${company.name}`;
+      description = `Subscription Invoice (${invoice.transactionId || invoice.id}) for ${company.name}`;
     } else {
       const pricing = await this.resolvePlanPricing(targetPlanName, undefined, false, targetPlanType);
       if (pricing.isFreeTrial || pricing.price <= 0) {
@@ -1566,15 +1594,15 @@ export class SuperAdminService {
       targetPlanType = pricing.planType === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
       amountToCharge = pricing.price;
 
-      const isTier4 = isTier4PlanName(targetPlanName) || (pricing.overagePricePerUnit || 0) > 0;
-      if (isTier4 && targetPlanType === 'MONTHLY') {
-        const activeUnits = await countCompanyActiveUnits(company.id);
-        const included = pricing.maxUnits < 999999 ? pricing.maxUnits : 100;
-        const extraUnits = Math.max(0, activeUnits - included);
-        const overage = roundCents(extraUnits * (pricing.overagePricePerUnit || 0.5));
-        amountToCharge = roundCents(amountToCharge + overage);
+      const activeProperties = await countCompanyActiveProperties(company.id);
+      const { extraProperties, monthlyOverageAmount } = calculateExtraPropertyCharge(activeProperties, pricing.maxProperties);
+      if (targetPlanType === 'MONTHLY' && monthlyOverageAmount > 0) {
+        amountToCharge = roundCents(amountToCharge + monthlyOverageAmount);
       }
-      description = `Plan Upgrade: ${targetPlanName} (${targetPlanType === 'YEARLY' ? 'Annual' : 'Monthly'}) for ${company.name}`;
+      description =
+        extraProperties > 0 && targetPlanType === 'MONTHLY'
+          ? `Plan ${targetPlanName} (Monthly + ${extraProperties} extra properties) for ${company.name}`
+          : `Plan Upgrade: ${targetPlanName} (${targetPlanType === 'YEARLY' ? 'Annual' : 'Monthly'}) for ${company.name}`;
     }
 
     const initialLog = await this.recordPaymentAttempt({
@@ -1677,7 +1705,7 @@ export class SuperAdminService {
         throw new AppError('This invoice is already paid.', 400, 'ALREADY_PAID');
       }
       expectedAmount = roundCents(invoiceRecord.amount);
-      targetPlanName = company.planName || 'Tier 4';
+      targetPlanName = company.planName || 'Tier 1';
       targetPlanType = String(company.planType || 'MONTHLY').toUpperCase() === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
     } else {
       pricing = await this.resolvePlanPricing(targetPlanName, undefined, false, targetPlanType);
@@ -1688,13 +1716,10 @@ export class SuperAdminService {
       targetPlanType = pricing.planType === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
       expectedAmount = pricing.price;
 
-      const isTier4 = isTier4PlanName(targetPlanName) || (pricing.overagePricePerUnit || 0) > 0;
-      if (isTier4 && targetPlanType === 'MONTHLY') {
-        const activeUnits = await countCompanyActiveUnits(company.id);
-        const included = pricing.maxUnits < 999999 ? pricing.maxUnits : 100;
-        const extraUnits = Math.max(0, activeUnits - included);
-        const overage = roundCents(extraUnits * (pricing.overagePricePerUnit || 0.5));
-        expectedAmount = roundCents(expectedAmount + overage);
+      const activeProperties = await countCompanyActiveProperties(company.id);
+      const { monthlyOverageAmount } = calculateExtraPropertyCharge(activeProperties, pricing.maxProperties);
+      if (targetPlanType === 'MONTHLY' && monthlyOverageAmount > 0) {
+        expectedAmount = roundCents(expectedAmount + monthlyOverageAmount);
       }
     }
 
@@ -1733,7 +1758,7 @@ export class SuperAdminService {
           transactionId: `${txTag} | ${gatewayTxId}`,
         },
       });
-      if (txTag.startsWith('T4-M-')) {
+      if (txTag.startsWith('DWG-M-') || txTag.startsWith('T4-M-')) {
         const existingEnd = company.planEndsAt ? new Date(company.planEndsAt) : null;
         const cycleBase = existingEnd && existingEnd > now ? existingEnd : now;
         const nextEnd = new Date(cycleBase.getTime() + 30 * 24 * 60 * 60 * 1000);
@@ -1759,20 +1784,23 @@ export class SuperAdminService {
       const cycleBase = isSamePlanRenewal && oldPlanEndsAt && oldPlanEndsAt > now ? oldPlanEndsAt : now;
       const planEndsAt = new Date(cycleBase.getTime() + durationDays * 24 * 60 * 60 * 1000);
       const graceEndsAt = new Date(planEndsAt.getTime() + 7 * 24 * 60 * 60 * 1000);
-      const isTier4 = isTier4PlanName(targetPlanName) || (pricing.overagePricePerUnit || 0) > 0;
+      const activeProperties = await countCompanyActiveProperties(company.id);
+      const { extraProperties } = calculateExtraPropertyCharge(activeProperties, pricing.maxProperties);
       const preservedOverageAnchor =
-        isTier4 && isSamePlanRenewal && targetPlanType === 'YEARLY' && (company as any).overageAnchorDate
+        extraProperties > 0 && isSamePlanRenewal && targetPlanType === 'YEARLY' && (company as any).overageAnchorDate
           ? new Date((company as any).overageAnchorDate)
-          : isTier4
+          : extraProperties > 0
           ? now
           : null;
 
-      // Void any old Pending Tier 4 cycle invoices on plan upgrade/renewal
+      // Void any old Pending downgrade/cycle invoices on plan upgrade/renewal
       await prisma.saaSInvoice.updateMany({
         where: {
           companyId: company.id,
           status: 'Pending',
           OR: [
+            { transactionId: { startsWith: 'DWG-Y-OVG-' } },
+            { transactionId: { startsWith: 'DWG-M-' } },
             { transactionId: { startsWith: 'T4-Y-OVG-' } },
             { transactionId: { startsWith: 'T4-M-' } },
           ],
