@@ -2626,6 +2626,7 @@ export class PortalController {
         type: n.type || 'info',
         role: 'Tenant',
         read: n.read,
+        createdAt: n.createdAt,
         timestamp: new Date(n.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         date: new Date(n.createdAt).toISOString().split('T')[0],
       }));
