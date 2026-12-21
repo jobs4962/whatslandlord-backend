@@ -267,6 +267,7 @@ export class ReportService {
       companyId,
       propertyIds: allowedProperties,
       propertyId: query.propertyId,
+      search: query.search,
       page,
       limit,
     });
@@ -339,6 +340,7 @@ export class ReportService {
       unitId: query.unitId,
       tenantId: query.tenantId,
       status: query.status,
+      search: query.search,
       startDate: query.startDate ? new Date(query.startDate) : undefined,
       endDate: query.endDate ? new Date(query.endDate) : undefined,
       page,
@@ -877,28 +879,33 @@ export class ReportService {
     const totalExpenses = Number(expenses.reduce((acc, curr) => acc + curr.amount, 0).toFixed(2));
     const netProfit = Number((totalIncome - totalExpenses).toFixed(2));
 
+    const page = parseInt(query.page) || 1;
+    const limit = parseInt(query.limit) || 50;
+    const skip = (page - 1) * limit;
+    const paginatedTransactions = transactions.slice(skip, skip + limit);
+
     return {
       data: {
         income,
         expenses,
-        transactions,
+        transactions: paginatedTransactions,
         summary: {
           totalIncome,
           totalExpenses,
           netProfit,
         },
       },
-      transactions,
+      transactions: paginatedTransactions,
       summary: {
         totalIncome,
         totalExpenses,
         netProfit,
       },
       pagination: {
-        page: 1,
-        limit: transactions.length || 50,
+        page,
+        limit,
         totalRecords: transactions.length,
-        totalPages: transactions.length > 0 ? 1 : 0,
+        totalPages: Math.ceil(transactions.length / limit) || (transactions.length > 0 ? 1 : 0),
       },
     };
   }
@@ -925,6 +932,7 @@ export class ReportService {
       propertyId: query.propertyId,
       status: query.status,
       priority: query.priority,
+      search: query.search,
       startDate: query.startDate ? new Date(query.startDate) : undefined,
       endDate: query.endDate ? new Date(query.endDate) : undefined,
       page,
@@ -1002,6 +1010,7 @@ export class ReportService {
       tenantId: query.tenantId,
       paymentMethod: query.paymentMethod,
       status: query.status,
+      search: query.search,
       startDate: query.startDate ? new Date(query.startDate) : undefined,
       endDate: query.endDate ? new Date(query.endDate) : undefined,
       page,
@@ -1069,6 +1078,10 @@ export class ReportService {
       data,
       summary: {
         totalCollectedAmount: result.summary?.totalCollectedAmount ?? totalCollectedAmount,
+        fullPaidAmount: result.summary?.fullPaidAmount ?? totalCollectedAmount,
+        fullPaidCount: result.summary?.fullPaidCount ?? data.length,
+        partialPaidAmount: result.summary?.partialPaidAmount ?? 0,
+        partialPaidCount: result.summary?.partialPaidCount ?? 0,
         totalTransactions: result.summary?.totalTransactions ?? data.length,
         averageTransaction: result.summary?.averageTransaction ?? averageTransaction,
         topMethod,

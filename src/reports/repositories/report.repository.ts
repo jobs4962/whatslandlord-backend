@@ -421,10 +421,11 @@ export class ReportRepository {
     companyId?: string;
     propertyIds: string[];
     propertyId?: string;
+    search?: string;
     page: number;
     limit: number;
   }) {
-    const { companyId, propertyIds, propertyId, page, limit } = params;
+    const { companyId, propertyIds, propertyId, search, page, limit } = params;
     const softDeleted = await getSoftDeletedSets(companyId);
     const activePropertyIds = (propertyId ? [propertyId] : propertyIds).filter(
       (id) => !softDeleted.properties.has(id) && !softDeleted.inactiveProperties.has(id)
@@ -441,62 +442,50 @@ export class ReportRepository {
 
     const skip = (page - 1) * limit;
 
-    const [rawProperties, totalRecords, rawAllUnits] = await Promise.all([
-      prisma.property.findMany({
-        where: whereClause,
-        include: {
-          units: {
-            select: {
-              id: true,
-              status: true,
-            },
+    const allMatchedProperties = await prisma.property.findMany({
+      where: whereClause,
+      include: {
+        units: {
+          select: {
+            id: true,
+            status: true,
           },
         },
-        orderBy: [
-          { units: { _count: 'desc' } },
-          { name: 'asc' },
-        ],
-        skip,
-        take: limit,
-      }),
-      prisma.property.count({ where: whereClause }),
-      prisma.unit.findMany({
-        where: {
-          propertyId: { in: activePropertyIds },
-          property: {
-            status: { notIn: ['Inactive', 'Deleted'] },
-          },
-        },
-        select: {
-          id: true,
-          status: true,
-          propertyId: true,
-        },
-      }),
-    ]);
+      },
+      orderBy: [
+        { units: { _count: 'desc' } },
+        { name: 'asc' },
+      ],
+    });
 
-    const properties = rawProperties.map((p: any) => ({
+    const searchLower = search ? String(search).trim().toLowerCase() : '';
+    const searchedProperties = (searchLower
+      ? allMatchedProperties.filter((p: any) => String(p.name || '').toLowerCase().includes(searchLower))
+      : allMatchedProperties
+    ).map((p: any) => ({
       ...p,
       units: (p.units || []).filter((u: any) => !softDeleted.units.has(u.id) && String(u.status) !== 'Deleted'),
     }));
 
-    const allUnits = rawAllUnits.filter(
-      (u) => !softDeleted.units.has(u.id) && !softDeleted.properties.has(u.propertyId) && String(u.status) !== 'Deleted'
-    );
+    const totalRecords = searchedProperties.length;
+    const properties = searchedProperties.slice(skip, skip + limit);
 
-    let portfolioTotalUnits = allUnits.length;
+    let portfolioTotalUnits = 0;
     let portfolioOccupiedUnits = 0;
     let portfolioMaintenanceUnits = 0;
     let portfolioVacantUnits = 0;
 
-    allUnits.forEach((u) => {
-      if (u.status === 'Occupied') {
-        portfolioOccupiedUnits++;
-      } else if (u.status === 'UnderMaintenance') {
-        portfolioMaintenanceUnits++;
-      } else {
-        portfolioVacantUnits++;
-      }
+    searchedProperties.forEach((p: any) => {
+      (p.units || []).forEach((u: any) => {
+        portfolioTotalUnits += 1;
+        if (u.status === 'Occupied') {
+          portfolioOccupiedUnits++;
+        } else if (u.status === 'UnderMaintenance') {
+          portfolioMaintenanceUnits++;
+        } else {
+          portfolioVacantUnits++;
+        }
+      });
     });
 
     const overallOccupancyPercentage = portfolioTotalUnits > 0
@@ -525,6 +514,7 @@ export class ReportRepository {
     unitId?: string;
     tenantId?: string;
     status?: string;
+    search?: string;
     startDate?: Date;
     endDate?: Date;
     page: number;
@@ -532,7 +522,7 @@ export class ReportRepository {
     sortBy?: string;
     sortOrder?: 'asc' | 'desc';
   }) {
-    const { propertyIds, propertyId, unitId, tenantId, status, startDate, endDate, page, limit, sortBy, sortOrder = 'desc' } = params;
+    const { propertyIds, propertyId, unitId, tenantId, status, search, startDate, endDate, page, limit, sortBy, sortOrder = 'desc' } = params;
     const softDeleted = await this.getSoftDeletedIds(params.companyId);
     const activePropertyIds = (propertyId ? propertyIds.filter((id) => id === propertyId) : propertyIds).filter(
       (id) => !softDeleted.properties.includes(id)
@@ -649,7 +639,43 @@ export class ReportRepository {
       if (inv.tenant.unitId && inv.tenant.unitId !== matchedUnit.id) return false;
 
       const bal = Number(inv.balance ?? (Number(inv.amount || 0) - Number(inv.paidAmount || 0)));
-      return bal > 0;
+      if (bal <= 0) return false;
+
+      if (search && String(search).trim()) {
+        const q = String(search).trim().toLowerCase();
+        const tFull = inv.tenant ? `${inv.tenant.firstName || ''} ${inv.tenant.lastName || ''}`.toLowerCase() : String(inv.tenantName || '').toLowerCase();
+        const pName = String(inv.propertyName || '').toLowerCase();
+        const uNum = String(inv.unitNumber || inv.tenant?.unit?.unitNumber || '').toLowerCase();
+        const invStatus = String(inv.status || '').toLowerCase();
+        if (!tFull.includes(q) && !pName.includes(q) && !uNum.includes(q) && !invStatus.includes(q)) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+
+    const dir = sortOrder === 'asc' ? 1 : -1;
+    allDelinquentInvoices.sort((a: any, b: any) => {
+      if (sortBy === 'tenantName') {
+        const aName = `${a.tenant?.firstName || ''} ${a.tenant?.lastName || ''}`.trim() || String(a.tenantName || '');
+        const bName = `${b.tenant?.firstName || ''} ${b.tenant?.lastName || ''}`.trim() || String(b.tenantName || '');
+        return aName.localeCompare(bName) * dir;
+      }
+      if (sortBy === 'propertyName') return String(a.propertyName || '').localeCompare(String(b.propertyName || '')) * dir;
+      if (sortBy === 'unitNumber') return String(a.unitNumber || '').localeCompare(String(b.unitNumber || '')) * dir;
+      if (sortBy === 'rentAmount' || sortBy === 'amount') return (Number(a.amount || 0) - Number(b.amount || 0)) * dir;
+      if (sortBy === 'paidAmount') return (Number(a.paidAmount || 0) - Number(b.paidAmount || 0)) * dir;
+      if (sortBy === 'outstandingBalance' || sortBy === 'balance' || sortBy === 'daysLate') {
+        const aBal = Number(a.balance ?? (Number(a.amount || 0) - Number(a.paidAmount || 0)));
+        const bBal = Number(b.balance ?? (Number(b.amount || 0) - Number(b.paidAmount || 0)));
+        if (sortBy === 'daysLate') {
+          return String(a.dueDate || '').localeCompare(String(b.dueDate || '')) * -dir;
+        }
+        return (aBal - bBal) * dir;
+      }
+      if (sortBy === 'paymentStatus') return String(a.status || '').localeCompare(String(b.status || '')) * dir;
+      return String(a.dueDate || '').localeCompare(String(b.dueDate || '')) * dir;
     });
 
     const totalRecords = allDelinquentInvoices.length;
@@ -741,6 +767,7 @@ export class ReportRepository {
     propertyId?: string;
     status?: string;
     priority?: string;
+    search?: string;
     startDate?: Date;
     endDate?: Date;
     page: number;
@@ -748,7 +775,7 @@ export class ReportRepository {
     sortBy?: string;
     sortOrder?: 'asc' | 'desc';
   }) {
-    const { propertyIds, propertyId, status, priority, startDate, endDate, page, limit, sortBy, sortOrder = 'desc' } = params;
+    const { propertyIds, propertyId, status, priority, search, startDate, endDate, page, limit, sortBy, sortOrder = 'desc' } = params;
     const activePropertyIds = propertyId ? [propertyId] : propertyIds;
 
     if (activePropertyIds.length === 0) {
@@ -936,18 +963,27 @@ export class ReportRepository {
       };
     });
 
-    const combined = [...formattedSRs, ...formattedWOs];
+    const searchLower = search ? String(search).trim().toLowerCase() : '';
+    const combined = [...formattedSRs, ...formattedWOs].filter((item) => {
+      if (!searchLower) return true;
+      const hay = `${item.title || ''} ${item.propertyName || ''} ${item.unitNumber || ''} ${item.assignedTechnician || ''} ${item.vendorName || ''} ${item.priority || ''} ${item.status || ''}`.toLowerCase();
+      return hay.includes(searchLower);
+    });
 
+    const dir = sortOrder === 'asc' ? 1 : -1;
     combined.sort((a, b) => {
-      if (sortBy === 'estimatedCost') {
-        return sortOrder === 'asc' ? a.estimatedCost - b.estimatedCost : b.estimatedCost - a.estimatedCost;
-      }
-      if (sortBy === 'actualCost') {
-        return sortOrder === 'asc' ? a.actualCost - b.actualCost : b.actualCost - a.actualCost;
-      }
+      if (sortBy === 'estimatedCost') return (a.estimatedCost - b.estimatedCost) * dir;
+      if (sortBy === 'actualCost') return (a.actualCost - b.actualCost) * dir;
+      if (sortBy === 'propertyName') return String(a.propertyName || '').localeCompare(String(b.propertyName || '')) * dir;
+      if (sortBy === 'unitNumber') return String(a.unitNumber || '').localeCompare(String(b.unitNumber || '')) * dir;
+      if (sortBy === 'issue' || sortBy === 'title') return String(a.title || '').localeCompare(String(b.title || '')) * dir;
+      if (sortBy === 'priority') return String(a.priority || '').localeCompare(String(b.priority || '')) * dir;
+      if (sortBy === 'status') return String(a.status || '').localeCompare(String(b.status || '')) * dir;
+      if (sortBy === 'assignedPerson') return String(a.assignedTechnician || '').localeCompare(String(b.assignedTechnician || '')) * dir;
+      if (sortBy === 'vendor') return String(a.vendorName || '').localeCompare(String(b.vendorName || '')) * dir;
       const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
       const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-      return sortOrder === 'asc' ? timeA - timeB : timeB - timeA;
+      return (timeA - timeB) * dir;
     });
 
     let totalEstimatedCost = 0;
@@ -997,6 +1033,7 @@ export class ReportRepository {
     tenantId?: string;
     paymentMethod?: string;
     status?: string;
+    search?: string;
     startDate?: Date;
     endDate?: Date;
     page: number;
@@ -1011,6 +1048,7 @@ export class ReportRepository {
       tenantId,
       paymentMethod,
       status,
+      search,
       startDate,
       endDate,
       page,
@@ -1025,7 +1063,20 @@ export class ReportRepository {
     );
 
     if (activePropertyIds.length === 0) {
-      return { payments: [], totalRecords: 0, summary: { totalCollectedAmount: 0, totalTransactions: 0, averageTransaction: 0, methodMap: {} } };
+      return {
+        payments: [],
+        totalRecords: 0,
+        summary: {
+          totalCollectedAmount: 0,
+          fullPaidAmount: 0,
+          fullPaidCount: 0,
+          partialPaidAmount: 0,
+          partialPaidCount: 0,
+          totalTransactions: 0,
+          averageTransaction: 0,
+          methodMap: {},
+        },
+      };
     }
 
     const whereClause: any = {
@@ -1110,45 +1161,87 @@ export class ReportRepository {
     }
 
     const skip = (page - 1) * limit;
+    const rawAllPayments = await prisma.rentPayment.findMany({
+      where: whereClause,
+      include: {
+        tenant: true,
+        property: true,
+        unit: true,
+      },
+    });
 
-    let orderBy: any = { paidDate: sortOrder };
-    if (sortBy === 'amount') orderBy = { amount: sortOrder };
+    const searchLower = search ? String(search).trim().toLowerCase() : '';
+    const validAllPayments = rawAllPayments.filter((p: any) => {
+      if (p.referenceNumber && String(p.referenceNumber).toUpperCase().startsWith('REFUND-')) {
+        return false;
+      }
+      if (searchLower) {
+        const tenantStr = p.tenant ? `${p.tenant.firstName || ''} ${p.tenant.lastName || ''}`.toLowerCase() : String(p.tenantName || '').toLowerCase();
+        const propStr = String(p.property?.name || p.propertyName || '').toLowerCase();
+        const unitStr = String(p.unit?.unitNumber || p.unitNumber || '').toLowerCase();
+        const refStr = String(p.referenceNumber || '').toLowerCase();
+        const methodStr = String(p.paymentMethod || '').toLowerCase();
+        const statusStr = String(p.status || '').toLowerCase();
+        if (
+          !tenantStr.includes(searchLower) &&
+          !propStr.includes(searchLower) &&
+          !unitStr.includes(searchLower) &&
+          !refStr.includes(searchLower) &&
+          !methodStr.includes(searchLower) &&
+          !statusStr.includes(searchLower)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
 
-    const [rawPayments, totalRecords, allPayments] = await Promise.all([
-      prisma.rentPayment.findMany({
-        where: whereClause,
-        include: {
-          tenant: true,
-          property: true,
-          unit: true,
-        },
-        orderBy,
-        skip,
-        take: limit,
-      }),
-      prisma.rentPayment.count({ where: whereClause }),
-      prisma.rentPayment.findMany({
-        where: whereClause,
-      }),
-    ]);
+    const sortDir = sortOrder === 'asc' ? 1 : -1;
+    validAllPayments.sort((a: any, b: any) => {
+      if (sortBy === 'tenantName') {
+        const aName = a.tenant ? `${a.tenant.firstName || ''} ${a.tenant.lastName || ''}`.trim() : String(a.tenantName || '');
+        const bName = b.tenant ? `${b.tenant.firstName || ''} ${b.tenant.lastName || ''}`.trim() : String(b.tenantName || '');
+        return aName.localeCompare(bName) * sortDir;
+      }
+      if (sortBy === 'propertyName') return String(a.property?.name || '').localeCompare(String(b.property?.name || '')) * sortDir;
+      if (sortBy === 'unitNumber') return String(a.unit?.unitNumber || '').localeCompare(String(b.unit?.unitNumber || '')) * sortDir;
+      if (sortBy === 'amount') return (Number(a.amount || 0) - Number(b.amount || 0)) * sortDir;
+      if (sortBy === 'paymentMethod') return String(a.paymentMethod || '').localeCompare(String(b.paymentMethod || '')) * sortDir;
+      if (sortBy === 'referenceNumber') return String(a.referenceNumber || '').localeCompare(String(b.referenceNumber || '')) * sortDir;
+      if (sortBy === 'paymentStatus') return String(a.status || '').localeCompare(String(b.status || '')) * sortDir;
+      const aTime = new Date(a.paidDate || a.createdAt || 0).getTime();
+      const bTime = new Date(b.paidDate || b.createdAt || 0).getTime();
+      return (aTime - bTime) * sortDir;
+    });
 
-    const payments = rawPayments.filter(
-      (p: any) => !(p.referenceNumber && String(p.referenceNumber).toUpperCase().startsWith('REFUND-'))
-    );
-    const validAllPayments = allPayments.filter(
-      (p: any) => !(p.referenceNumber && String(p.referenceNumber).toUpperCase().startsWith('REFUND-'))
-    );
+    const payments = validAllPayments.slice(skip, skip + limit);
 
     let totalCollectedAmount = 0;
+    let fullPaidAmount = 0;
+    let fullPaidCount = 0;
+    let partialPaidAmount = 0;
+    let partialPaidCount = 0;
     const methodMap: Record<string, number> = {};
 
     validAllPayments.forEach((p: any) => {
-      if (['Paid', 'PartiallyPaid', 'Partially Paid', 'Cleared', 'Completed'].includes(p.status) || !p.status) {
-        const amt = Number(p.amount || 0);
+      const amt = Number(p.amount || 0);
+      const stNorm = String(p.status || '').toLowerCase().replace(/[\s_-]/g, '');
+      const methodRaw = String(p.paymentMethod || 'Offline');
+      const isPartial =
+        stNorm === 'partiallypaid' ||
+        stNorm === 'partial' ||
+        methodRaw.toLowerCase().includes('partial');
+
+      if (isPartial) {
+        partialPaidAmount += amt;
+        partialPaidCount += 1;
+        totalCollectedAmount += amt;
+      } else if (stNorm === 'paid' || stNorm === 'cleared' || stNorm === 'completed' || !stNorm) {
+        fullPaidAmount += amt;
+        fullPaidCount += 1;
         totalCollectedAmount += amt;
       }
-      const m = p.paymentMethod || 'Offline';
-      methodMap[m] = (methodMap[m] || 0) + 1;
+      methodMap[methodRaw] = (methodMap[methodRaw] || 0) + 1;
     });
 
     const averageTransaction = validAllPayments.length > 0
@@ -1160,6 +1253,10 @@ export class ReportRepository {
       totalRecords: validAllPayments.length,
       summary: {
         totalCollectedAmount,
+        fullPaidAmount,
+        fullPaidCount,
+        partialPaidAmount,
+        partialPaidCount,
         totalTransactions: validAllPayments.length,
         averageTransaction,
         methodMap,
