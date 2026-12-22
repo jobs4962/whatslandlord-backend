@@ -6,6 +6,16 @@ import { whatsappService } from './whatsapp.service';
 import * as crypto from 'crypto';
 import { getNewYorkDateStr } from './billingAutomation.service';
 import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter';
+import {
+  ensurePaymentAllocationsTable,
+  getAllocationsForPayments,
+  buildResolvedAllocations,
+  savePaymentAllocations,
+  syncEditedPaymentAllocations,
+  deleteAllocationsForPayment,
+  reconcileTenantInvoices,
+  InvoiceAllocationInput,
+} from './invoiceReconciliation.service';
 
 
 type SupportedPaymentProvider = 'RAZORPAY' | 'STRIPE' | 'AUTHORIZE_NET';
@@ -550,6 +560,19 @@ export class PaymentService {
         return true;
       });
 
+    const attachAllocations = async (list: any[]) => {
+      const ids = list.map((p: any) => p.id).filter(Boolean);
+      const allocMap = await getAllocationsForPayments(ids);
+      return list.map((p: any) => {
+        const allocations = allocMap.get(p.id) || [];
+        return {
+          ...p,
+          allocations,
+          invoiceId: allocations[0]?.invoiceId || p.invoiceId || null,
+        };
+      });
+    };
+
     try {
       const payments = await prisma.rentPayment.findMany({
         where: cleanWhereClause,
@@ -563,7 +586,7 @@ export class PaymentService {
           paidDate: 'desc',
         },
       });
-      return filterActivePayments(payments);
+      return attachAllocations(filterActivePayments(payments));
     } catch (err: any) {
       if (err?.message?.includes('Field') || err?.message?.includes('Inconsistent query result')) {
         const rawPayments = await prisma.rentPayment.findMany({
@@ -597,7 +620,7 @@ export class PaymentService {
           unit: (p.unitId && unitMap.get(p.unitId)) || null,
           lease: (p.leaseId && leaseMap.get(p.leaseId)) || null,
         }));
-        return filterActivePayments(hydrated);
+        return attachAllocations(filterActivePayments(hydrated));
       }
       throw err;
     }
@@ -724,6 +747,28 @@ export class PaymentService {
       throw new Error('Cannot process payment: Valid Tenant, Property, Unit, and Lease are required.');
     }
 
+    const requestedAllocations: InvoiceAllocationInput[] = Array.isArray(data.invoiceAllocations) && data.invoiceAllocations.length > 0
+      ? data.invoiceAllocations
+          .filter((a: any) => a?.invoiceId)
+          .map((a: any) => ({
+            invoiceId: String(a.invoiceId),
+            ...(a.amount !== undefined ? { amount: Number(a.amount) } : {}),
+          }))
+      : Array.isArray(data.invoiceIds) && data.invoiceIds.length > 0
+      ? data.invoiceIds.filter(Boolean).map((id: any) => ({ invoiceId: String(id) }))
+      : data.invoiceId
+      ? [{ invoiceId: String(data.invoiceId) }]
+      : [];
+
+    if (data.requireInvoice && requestedAllocations.length === 0) {
+      throw new AppError(
+        'Please select at least one unpaid invoice before recording this payment.',
+        400,
+        'INVOICE_REQUIRED'
+      );
+    }
+
+    await ensurePaymentAllocationsTable();
     const refNum = data.referenceNumber || `REF-${Date.now()}`;
 
     return prisma.$transaction(async (tx: any) => {
@@ -732,6 +777,51 @@ export class PaymentService {
       });
       if (existingPayment) {
         throw new AppError(`A payment with reference number "${refNum}" has already been processed.`, 400, 'DUPLICATE_PAYMENT');
+      }
+
+      if (requestedAllocations.length > 0) {
+        const requestedIds = Array.from(new Set(requestedAllocations.map((a) => a.invoiceId)));
+        const selectedInvoices = await tx.invoice.findMany({
+          where: {
+            id: { in: requestedIds },
+            tenantId,
+            ...(data.companyId ? { companyId: data.companyId } : {}),
+            status: { notIn: ['Void', 'Cancelled'] },
+          },
+        });
+        if (selectedInvoices.length !== requestedIds.length) {
+          throw new AppError(
+            'One or more selected invoices do not belong to this tenant or cannot receive payment.',
+            400,
+            'INVALID_INVOICE_SELECTION'
+          );
+        }
+
+        const totalAvailableBalance = selectedInvoices.reduce((sum: number, inv: any) => {
+          const invAmt = Number(inv.amount || 0);
+          const invPaid = Number(inv.paidAmount || 0);
+          const bal =
+            inv.balance !== undefined && inv.balance !== null
+              ? Math.max(0, Number(inv.balance))
+              : Math.max(0, invAmt - invPaid);
+          return sum + bal;
+        }, 0);
+
+        if (totalAvailableBalance <= 0.005) {
+          throw new AppError(
+            'Selected invoice(s) are already fully paid.',
+            400,
+            'INVOICE_ALREADY_PAID'
+          );
+        }
+
+        if (Number(data.amount) > totalAvailableBalance + 0.01) {
+          throw new AppError(
+            `Payment amount ($${Number(data.amount).toLocaleString()}) exceeds selected invoice balance ($${(Math.round(totalAvailableBalance * 100) / 100).toLocaleString()}).`,
+            400,
+            'AMOUNT_EXCEEDS_INVOICES'
+          );
+        }
       }
 
       const createdByValue = data.createdBy || (data.userRole === 'Tenant' ? 'Tenant Portal' : 'Manager');
@@ -853,67 +943,28 @@ export class PaymentService {
 
 
 
-      if (data.invoiceId) {
-        const targetInvoice = await tx.invoice.findUnique({
-          where: { id: String(data.invoiceId) },
-        });
-        if (targetInvoice) {
-          const payAmt = Number(data.amount || 0);
-          const invAmt = Number(targetInvoice.amount || 0);
-          const currentPaid = Number(targetInvoice.paidAmount || 0);
-          const currentBal = Number(targetInvoice.balance ?? Math.max(0, invAmt - currentPaid));
-
-          // If the invoice was created concurrently with paidAmount already set to this payment amount, do not double-count
-          const isAlreadyPreApplied =
-            Math.abs(currentPaid - payAmt) < 0.01 &&
-            Math.abs(currentBal - Math.max(0, invAmt - payAmt)) < 0.01;
-
-          const newPaid = isAlreadyPreApplied ? currentPaid : Math.min(invAmt, currentPaid + payAmt);
-          const newBal = Math.max(0, invAmt - newPaid);
-          const newStatus = newBal <= 0 ? 'Paid' : newPaid > 0 ? 'Partially Paid' : targetInvoice.status;
-
-          await tx.invoice.update({
-            where: { id: targetInvoice.id },
-            data: {
-              paidAmount: newPaid,
-              balance: newBal,
-              status: newStatus,
-            },
-          });
-        }
-      } else {
-        const unpaidInvoices = await tx.invoice.findMany({
-          where: { tenantId, status: { in: ['Sent', 'Overdue', 'Partially Paid', 'Unpaid', 'Draft'] } },
-          orderBy: { dueDate: 'asc' },
-        });
-
-        let remainingAmount = Number(data.amount);
-        for (const invoice of unpaidInvoices) {
-          if (remainingAmount <= 0) break;
-          const currentBalance = invoice.balance || 0;
-          if (remainingAmount >= currentBalance) {
-            await tx.invoice.update({
-              where: { id: invoice.id },
-              data: {
-                paidAmount: { increment: currentBalance },
-                balance: 0,
-                status: 'Paid',
-              },
-            });
-            remainingAmount -= currentBalance;
-          } else {
-            await tx.invoice.update({
-              where: { id: invoice.id },
-              data: {
-                paidAmount: { increment: remainingAmount },
-                balance: { decrement: remainingAmount },
-                status: 'Partially Paid',
-              },
-            });
-            remainingAmount = 0;
-          }
+      if (requestedAllocations.length > 0) {
+        const resolvedAllocations = await buildResolvedAllocations(
+          tx,
+          tenantId,
+          payment.companyId || data.companyId || null,
+          Number(data.amount),
+          requestedAllocations
+        );
+        if (resolvedAllocations.length > 0) {
+          await savePaymentAllocations(
+            tx,
+            payment.id,
+            tenantId,
+            payment.companyId || data.companyId || null,
+            resolvedAllocations
+          );
         }
       }
+
+      await reconcileTenantInvoices(tenantId, tx, {
+        companyId: payment.companyId || data.companyId || null,
+      });
 
       // Update Checking Account (Asset)
       const checkingAccount = await tx.coAAccount.findFirst({
@@ -966,7 +1017,13 @@ export class PaymentService {
       throw new AppError('Payment record not found.', 404, 'NOT_FOUND');
     }
 
-    return payment;
+    const allocMap = await getAllocationsForPayments([payment.id]);
+    const allocations = allocMap.get(payment.id) || [];
+    return {
+      ...payment,
+      allocations,
+      invoiceId: allocations[0]?.invoiceId || null,
+    };
   }
 
   async updatePayment(id: string, data: any, companyId?: string) {
@@ -999,6 +1056,8 @@ export class PaymentService {
     if (data.referenceNumber !== undefined) updateData.referenceNumber = data.referenceNumber;
     if (data.status !== undefined) updateData.status = data.status;
 
+    await ensurePaymentAllocationsTable();
+
     return prisma.$transaction(async (tx: any) => {
       if (data.amount !== undefined && Number(data.amount) !== existingPayment.amount) {
         const diff = Number(data.amount) - existingPayment.amount;
@@ -1026,39 +1085,9 @@ export class PaymentService {
             data: { balance: { increment: diff } },
           });
         }
-
-        // Sync associated invoice balance & status if any (match by invoiceId or dueDate month first)
-        const payMonth = existingPayment.dueDate
-          ? new Date(existingPayment.dueDate).toISOString().slice(0, 7)
-          : existingPayment.paidDate
-          ? new Date(existingPayment.paidDate).toISOString().slice(0, 7)
-          : '';
-        const tenantInvoices = await tx.invoice.findMany({
-          where: {
-            tenantId: existingPayment.tenantId,
-          },
-          orderBy: { createdAt: 'desc' },
-        });
-        const linkedInvoice =
-          (data.invoiceId && tenantInvoices.find((inv: any) => inv.id === data.invoiceId)) ||
-          (payMonth && tenantInvoices.find((inv: any) => String(inv.dueDate || '').slice(0, 7) === payMonth)) ||
-          tenantInvoices[0];
-        if (linkedInvoice) {
-          const newPaidAmount = Math.max(0, (linkedInvoice.paidAmount || 0) + diff);
-          const newBalance = Math.max(0, linkedInvoice.amount - newPaidAmount);
-          const newStatus = newBalance <= 0 ? 'Paid' : (newPaidAmount > 0 ? 'Partially Paid' : 'Overdue');
-          await tx.invoice.update({
-            where: { id: linkedInvoice.id },
-            data: {
-              paidAmount: newPaidAmount,
-              balance: newBalance,
-              status: newStatus,
-            },
-          });
-        }
       }
 
-      return tx.rentPayment.update({
+      const updatedPayment = await tx.rentPayment.update({
         where: { id },
         data: updateData,
         include: {
@@ -1068,6 +1097,31 @@ export class PaymentService {
           lease: true,
         },
       });
+
+      if (existingPayment.tenantId) {
+        const explicitAllocs: InvoiceAllocationInput[] | undefined =
+          Array.isArray(data.invoiceAllocations) && data.invoiceAllocations.length > 0
+            ? data.invoiceAllocations
+            : Array.isArray(data.invoiceIds) && data.invoiceIds.length > 0
+            ? data.invoiceIds.map((invId: any) => ({ invoiceId: String(invId) }))
+            : data.invoiceId
+            ? [{ invoiceId: String(data.invoiceId) }]
+            : undefined;
+
+        await syncEditedPaymentAllocations(
+          tx,
+          id,
+          existingPayment.tenantId,
+          companyId || existingPayment.companyId || null,
+          Number(updatedPayment.amount),
+          explicitAllocs
+        );
+        await reconcileTenantInvoices(existingPayment.tenantId, tx, {
+          companyId: companyId || existingPayment.companyId || null,
+        });
+      }
+
+      return updatedPayment;
     }, {
       maxWait: 10000,
       timeout: 30000,
@@ -1086,48 +1140,9 @@ export class PaymentService {
       throw new AppError('Payment record not found.', 404, 'NOT_FOUND');
     }
 
+    await ensurePaymentAllocationsTable();
+
     return prisma.$transaction(async (tx: any) => {
-      const payMonth = payment.dueDate
-        ? getNewYorkDateStr(payment.dueDate).slice(0, 7)
-        : payment.paidDate
-        ? getNewYorkDateStr(payment.paidDate).slice(0, 7)
-        : '';
-      const rawTenantInvoices = await tx.invoice.findMany({
-        where: { tenantId: payment.tenantId },
-        orderBy: { dueDate: 'desc' },
-      });
-      // Prioritize the invoice matching this payment's billing month first
-      const tenantInvoices = payMonth
-        ? [
-            ...rawTenantInvoices.filter((inv: any) => String(inv.dueDate || '').slice(0, 7) === payMonth),
-            ...rawTenantInvoices.filter((inv: any) => String(inv.dueDate || '').slice(0, 7) !== payMonth),
-          ]
-        : rawTenantInvoices;
-
-      let amountToRevert = Math.max(0, Number(payment.amount || 0));
-      for (const invoice of tenantInvoices) {
-        if (amountToRevert <= 0) break;
-        const currentPaid = Math.max(0, Number(invoice.paidAmount || 0));
-        const invAmount = Math.max(0, Number(invoice.amount || 0));
-        const currentBal = Math.max(0, Number(invoice.balance ?? Math.max(0, invAmount - currentPaid)));
-        if (currentPaid > 0) {
-          const revertFromInvoice = Math.min(amountToRevert, currentPaid);
-          const newPaidAmount = Math.max(0, Math.round((currentPaid - revertFromInvoice) * 100) / 100);
-          const newBalance = Math.min(invAmount, Math.max(0, Math.round((currentBal + revertFromInvoice) * 100) / 100));
-          const newStatus = newPaidAmount <= 0 ? 'Overdue' : 'Partially Paid';
-
-          await tx.invoice.update({
-            where: { id: invoice.id },
-            data: {
-              paidAmount: newPaidAmount,
-              balance: newBalance,
-              status: newStatus,
-            },
-          });
-          amountToRevert = Math.max(0, Math.round((amountToRevert - revertFromInvoice) * 100) / 100);
-        }
-      }
-
       const checkingAccount = await tx.coAAccount.findFirst({
         where: companyId
           ? { companyId, OR: [{ accountCode: '1010' }, { type: 'Asset' }] }
@@ -1154,9 +1169,16 @@ export class PaymentService {
         });
       }
 
+      await deleteAllocationsForPayment(tx, payment.id);
       await tx.rentPayment.delete({
         where: { id: payment.id },
       });
+
+      if (payment.tenantId) {
+        await reconcileTenantInvoices(payment.tenantId, tx, {
+          companyId: companyId || payment.companyId || null,
+        });
+      }
 
       return { message: 'Payment deleted successfully.' };
     }, {

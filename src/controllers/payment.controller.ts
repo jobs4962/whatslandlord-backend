@@ -19,7 +19,7 @@ export class PaymentController {
   async processPayment(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
       const companyId = req.user?.companyId;
-      const { tenantId, propertyId, unitId, leaseId, invoiceId } = req.body;
+      const { tenantId, propertyId, unitId, leaseId, invoiceId, invoiceIds, invoiceAllocations } = req.body;
 
       if (companyId) {
         if (tenantId) {
@@ -38,9 +38,21 @@ export class PaymentController {
           const lease = await prisma.lease.findFirst({ where: { id: leaseId, companyId } });
           if (!lease) throw new AppError('Lease not found.', 404, 'NOT_FOUND');
         }
-        if (invoiceId) {
-          const invoice = await prisma.invoice.findFirst({ where: { id: invoiceId, companyId } });
-          if (!invoice) throw new AppError('Invoice not found.', 404, 'NOT_FOUND');
+        const targetInvoiceIds = Array.from(
+          new Set([
+            ...(invoiceId ? [String(invoiceId)] : []),
+            ...(Array.isArray(invoiceIds) ? invoiceIds.map((id: any) => String(id)) : []),
+            ...(Array.isArray(invoiceAllocations) ? invoiceAllocations.map((a: any) => String(a?.invoiceId || '')).filter(Boolean) : []),
+          ])
+        );
+        if (targetInvoiceIds.length > 0) {
+          const matchedInvoices = await prisma.invoice.findMany({
+            where: { id: { in: targetInvoiceIds }, companyId },
+            select: { id: true },
+          });
+          if (matchedInvoices.length !== targetInvoiceIds.length) {
+            throw new AppError('One or more selected invoices were not found.', 404, 'NOT_FOUND');
+          }
         }
       }
 

@@ -1,6 +1,7 @@
 import prisma from '../config/database';
 import { emailService } from './email.service';
 import { getSoftDeletedSets } from '../utils/restoreBinFilter';
+import { reconcileTenantInvoices } from './invoiceReconciliation.service';
 
 // Helper function to get YYYY-MM-DD in America/New_York timezone
 export function getNewYorkDateStr(input?: Date | string): string {
@@ -209,6 +210,13 @@ export async function generateAutoInvoices() {
           });
           existingYearMonths.add(billingYearMonth);
           console.log(`[Auto-Billing (NY)] Created invoice for ${tenantName} for cycle date ${billingDateStr} (amount: $${invoiceAmount})`);
+
+          if (lease.tenantId) {
+            await reconcileTenantInvoices(lease.tenantId, prisma, {
+              companyId: lease.companyId || null,
+              skipIfNoPayments: true,
+            });
+          }
 
           if (lease.companyId && createdInvoice.tenantId) {
             emailService.sendInvoiceGeneratedEmail(lease.companyId, createdInvoice).catch((err) => {
