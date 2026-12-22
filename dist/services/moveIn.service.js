@@ -7,6 +7,7 @@ exports.moveInService = exports.MoveInService = void 0;
 const database_1 = __importDefault(require("../config/database"));
 const auditHelper_1 = require("../utils/auditHelper");
 const notification_helper_1 = require("./notification.helper");
+const billingAutomation_service_1 = require("./billingAutomation.service");
 class MoveInService {
     async getAllMoveIns(companyId, status) {
         // 1. Auto-sync any Lease with Pending_Move_In that doesn't have a MoveIn record yet
@@ -284,8 +285,22 @@ class MoveInService {
                     },
                 });
                 if (!existingInvoice) {
+                    const startUTC = (0, billingAutomation_service_1.parseDateUTC)(dueDateStr);
+                    const endUTC = lease.endDate ? (0, billingAutomation_service_1.parseDateUTC)(lease.endDate.toISOString()) : null;
+                    const isSameEndMonth = Boolean(startUTC && endUTC && startUTC.toISOString().slice(0, 7) === endUTC.toISOString().slice(0, 7));
+                    const proration = isSameEndMonth && startUTC && endUTC
+                        ? (0, billingAutomation_service_1.calculateProratedLastMonthRent)(lease.rentAmount, endUTC, startUTC)
+                        : startUTC
+                            ? (0, billingAutomation_service_1.calculateProratedFirstMonthRent)(lease.rentAmount, startUTC)
+                            : { amount: lease.rentAmount, isProrated: false, daysInMonth: 0, remainingDays: 0 };
+                    const invoiceAmount = proration.amount;
                     const lineItems = [
-                        { description: 'Rent Charge (Move-In)', amount: lease.rentAmount },
+                        {
+                            description: proration.isProrated
+                                ? `Prorated Rent Charge (Move-In · ${proration.remainingDays}/${proration.daysInMonth} days)`
+                                : 'Rent Charge (Move-In)',
+                            amount: invoiceAmount,
+                        },
                     ];
                     generatedInvoice = await tx.invoice.create({
                         data: {
@@ -295,12 +310,14 @@ class MoveInService {
                             propertyName,
                             unitNumber,
                             dueDate: dueDateStr,
-                            amount: lease.rentAmount,
-                            balance: lease.rentAmount,
+                            amount: invoiceAmount,
+                            balance: invoiceAmount,
                             paidAmount: 0,
                             status: 'Sent',
                             lineItems: JSON.stringify(lineItems),
-                            notes: `Immediate rent invoice generated upon Move-In completion`,
+                            notes: proration.isProrated
+                                ? `Immediate prorated rent invoice (${proration.remainingDays}/${proration.daysInMonth} days) generated upon Move-In completion`
+                                : `Immediate rent invoice generated upon Move-In completion`,
                             companyId: moveIn.companyId || lease.companyId,
                         },
                     });
@@ -308,7 +325,7 @@ class MoveInService {
                     try {
                         await (0, notification_helper_1.createNotification)({
                             title: 'Move-In Invoice Generated',
-                            message: `Immediate rent invoice of $${lease.rentAmount} generated for ${tenantName} (${propertyName} - ${unitNumber}).`,
+                            message: `Immediate rent invoice of $${invoiceAmount} generated for ${tenantName} (${propertyName} - ${unitNumber}).`,
                             role: 'Property Manager',
                             type: 'success',
                             companyId: moveIn.companyId || lease.companyId,
