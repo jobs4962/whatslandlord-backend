@@ -38,150 +38,189 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.paymentService = exports.PaymentService = void 0;
 const database_1 = __importDefault(require("../config/database"));
+const authorizeNet_service_1 = require("./authorizeNet.service");
 const appError_1 = require("../utils/appError");
 const crypto_1 = require("../utils/crypto");
 const whatsapp_service_1 = require("./whatsapp.service");
 const crypto = __importStar(require("crypto"));
-const billingAutomation_service_1 = require("./billingAutomation.service");
+const restoreBinFilter_1 = require("../utils/restoreBinFilter");
+const invoiceReconciliation_service_1 = require("./invoiceReconciliation.service");
 class PaymentService {
-    /**
-     * Get active payment gateway configuration for a specific property or company fallback
-     */
-    async getActiveGateway(companyId, propertyId, user) {
+    async resolveTenantContext(companyId, propertyId, user) {
+        let resolvedCompanyId = companyId;
         let resolvedPropertyId = propertyId;
-        // If tenant user and propertyId not specified, resolve from tenant's assigned property
-        if (!resolvedPropertyId && (user?.roleName === 'Tenant' || user?.role === 'Tenant') && user?.email) {
+        let tenantRecord = null;
+        const role = user?.roleName || user?.role;
+        if ((role === 'Tenant' || !resolvedPropertyId) && user?.email) {
             try {
-                const tenant = await database_1.default.tenant.findFirst({
-                    where: { email: user.email },
+                tenantRecord = await database_1.default.tenant.findFirst({
+                    where: {
+                        email: user.email,
+                        ...(resolvedCompanyId ? { companyId: resolvedCompanyId } : {}),
+                    },
                     include: { unit: true },
                 });
-                if (tenant?.propertyId) {
-                    resolvedPropertyId = tenant.propertyId;
+                if (!resolvedCompanyId && tenantRecord?.companyId) {
+                    resolvedCompanyId = tenantRecord.companyId;
                 }
-                else if (tenant?.unit?.propertyId) {
-                    resolvedPropertyId = tenant.unit.propertyId;
+                if (!resolvedPropertyId) {
+                    if (tenantRecord?.propertyId) {
+                        resolvedPropertyId = tenantRecord.propertyId;
+                    }
+                    else if (tenantRecord?.unit?.propertyId) {
+                        resolvedPropertyId = tenantRecord.unit.propertyId;
+                    }
                 }
             }
             catch (err) {
-                console.error('Failed to auto-resolve tenant property for gateway:', err);
+                console.error('Failed to resolve tenant context for gateway:', err);
             }
         }
-        // 1. Property-specific Gateway (1st Priority)
+        let propertyRecord = null;
         if (resolvedPropertyId) {
-            const property = await database_1.default.property.findUnique({
-                where: { id: resolvedPropertyId },
+            propertyRecord = await database_1.default.property.findFirst({
+                where: {
+                    id: resolvedPropertyId,
+                    ...(resolvedCompanyId ? { companyId: resolvedCompanyId } : {}),
+                },
             });
-            if (property &&
-                property.paymentProvider &&
-                property.paymentProvider !== 'COMPANY_DEFAULT' &&
-                property.paymentStatus === 'Active' &&
-                property.paymentAccountId) {
-                if (property.paymentProvider === 'RAZORPAY') {
-                    return {
-                        provider: 'RAZORPAY',
-                        keyId: property.paymentAccountId,
-                        source: 'PROPERTY',
-                        propertyId: property.id,
-                        propertyName: property.name,
-                    };
-                }
-                if (property.paymentProvider === 'STRIPE') {
-                    return {
-                        provider: 'STRIPE',
-                        publishableKey: property.paymentAccountId,
-                        source: 'PROPERTY',
-                        propertyId: property.id,
-                        propertyName: property.name,
-                    };
-                }
-                if (property.paymentProvider === 'AUTHORIZE_NET') {
-                    return {
-                        provider: 'AUTHORIZE_NET',
-                        apiLoginId: property.paymentAccountId,
-                        source: 'PROPERTY',
-                        propertyId: property.id,
-                        propertyName: property.name,
-                    };
-                }
-            }
         }
-        // 2. Company-level Gateway (Option 2 Fallback)
-        if (companyId) {
-            const integrations = await database_1.default.companyIntegration.findMany({
-                where: { companyId, status: 'Active' },
-            });
-            const razorpay = integrations.find((i) => i.provider === 'RAZORPAY');
-            if (razorpay && razorpay.accountSid) {
-                return {
-                    provider: 'RAZORPAY',
-                    keyId: razorpay.accountSid,
-                    source: 'COMPANY',
-                };
-            }
-            const stripe = integrations.find((i) => i.provider === 'STRIPE');
-            if (stripe && stripe.accountSid) {
-                return {
-                    provider: 'STRIPE',
-                    publishableKey: stripe.accountSid,
-                    source: 'COMPANY',
-                };
-            }
-            const authorizeNet = integrations.find((i) => i.provider === 'AUTHORIZE_NET');
-            if (authorizeNet && authorizeNet.accountSid) {
-                return {
-                    provider: 'AUTHORIZE_NET',
-                    apiLoginId: authorizeNet.accountSid,
-                    source: 'COMPANY',
-                };
-            }
-        }
-        return { provider: 'MANUAL', options: ['ACH', 'Credit Card', 'Debit Card'], source: 'DEFAULT' };
+        return {
+            companyId: resolvedCompanyId,
+            propertyId: propertyRecord?.id || resolvedPropertyId,
+            property: propertyRecord,
+            tenant: tenantRecord,
+        };
     }
-    /**
-     * Create Razorpay Order via live Razorpay API (with property credentials or company fallback)
-     */
-    async createRazorpayOrder(amount, currency = 'USD', companyId, propertyId) {
-        let keyId = process.env.RAZORPAY_KEY_ID || '';
-        let keySecret = process.env.RAZORPAY_KEY_SECRET || '';
-        // Check Property first
-        if (propertyId) {
-            const prop = await database_1.default.property.findUnique({ where: { id: propertyId } });
-            if (prop &&
-                prop.paymentProvider === 'RAZORPAY' &&
+    async resolveProviderCredentials(provider, companyId, propertyId, user) {
+        const ctx = await this.resolveTenantContext(companyId, propertyId, user);
+        const prop = ctx.property;
+        // 1. Property-level custom gateway (if configured & not COMPANY_DEFAULT)
+        if (prop && prop.paymentProvider && prop.paymentProvider !== 'COMPANY_DEFAULT') {
+            if (prop.paymentProvider === provider &&
                 prop.paymentStatus === 'Active' &&
                 prop.paymentAccountId &&
                 prop.encryptedPaymentToken &&
                 prop.paymentTokenIv) {
-                keyId = prop.paymentAccountId;
                 try {
-                    keySecret = (0, crypto_1.decrypt)(prop.encryptedPaymentToken, prop.paymentTokenIv);
+                    const secretKey = (0, crypto_1.decrypt)(prop.encryptedPaymentToken, prop.paymentTokenIv);
+                    if (secretKey) {
+                        return {
+                            provider,
+                            publicKey: prop.paymentAccountId,
+                            secretKey,
+                            source: 'PROPERTY',
+                            companyId: prop.companyId || ctx.companyId,
+                            propertyId: prop.id,
+                            propertyName: prop.name,
+                        };
+                    }
                 }
-                catch (e) {
-                    console.error('Failed to decrypt Property Razorpay Secret', e);
+                catch (err) {
+                    console.error(`Failed to decrypt Property ${provider} secret:`, err);
                 }
             }
+            throw new appError_1.AppError(`${provider.replace('_', '.')} is not active or configured for this property.`, 400, 'GATEWAY_NOT_CONFIGURED');
         }
-        // Fallback to Company Integration
-        if ((!keyId || !keySecret) && companyId) {
+        // 2. Company-level integration (strictly scoped to companyId, ZERO .env fallback)
+        if (ctx.companyId) {
             const integration = await database_1.default.companyIntegration.findFirst({
-                where: { companyId, provider: 'RAZORPAY', status: 'Active' },
+                where: { companyId: ctx.companyId, provider, status: 'Active' },
             });
             if (integration && integration.accountSid && integration.encryptedAuthToken && integration.encryptionIv) {
-                keyId = integration.accountSid;
                 try {
-                    keySecret = (0, crypto_1.decrypt)(integration.encryptedAuthToken, integration.encryptionIv);
+                    const secretKey = (0, crypto_1.decrypt)(integration.encryptedAuthToken, integration.encryptionIv);
+                    if (secretKey) {
+                        return {
+                            provider,
+                            publicKey: integration.accountSid,
+                            secretKey,
+                            source: 'COMPANY',
+                            companyId: ctx.companyId,
+                            propertyId: ctx.propertyId,
+                            propertyName: prop?.name,
+                        };
+                    }
                 }
-                catch (e) {
-                    console.error('Failed to decrypt Razorpay Key Secret', e);
+                catch (err) {
+                    console.error(`Failed to decrypt Company ${provider} secret:`, err);
                 }
             }
         }
-        if (!keyId || !keySecret) {
-            throw new appError_1.AppError('Razorpay credentials not configured for this property or company.', 400, 'GATEWAY_ERROR');
+        throw new appError_1.AppError(`${provider.replace('_', '.')} gateway is not configured or active for your property manager.`, 400, 'GATEWAY_NOT_CONFIGURED');
+    }
+    /**
+     * Get active payment gateway configuration(s) for a specific property or company (NO .env/mock fallback)
+     */
+    async getActiveGateway(companyId, propertyId, user) {
+        const ctx = await this.resolveTenantContext(companyId, propertyId, user);
+        const property = ctx.property;
+        // 1. Property-specific Gateway override
+        if (property && property.paymentProvider && property.paymentProvider !== 'COMPANY_DEFAULT') {
+            if (property.paymentStatus === 'Active' &&
+                property.paymentAccountId &&
+                property.encryptedPaymentToken &&
+                property.paymentTokenIv &&
+                ['RAZORPAY', 'STRIPE', 'AUTHORIZE_NET'].includes(property.paymentProvider)) {
+                const provider = property.paymentProvider;
+                const entry = {
+                    provider,
+                    source: 'PROPERTY',
+                    propertyId: property.id,
+                    propertyName: property.name,
+                    ...(provider === 'RAZORPAY' ? { keyId: property.paymentAccountId } : {}),
+                    ...(provider === 'STRIPE' ? { publishableKey: property.paymentAccountId } : {}),
+                    ...(provider === 'AUTHORIZE_NET' ? { apiLoginId: property.paymentAccountId } : {}),
+                };
+                return {
+                    ...entry,
+                    availableGateways: [entry],
+                };
+            }
+            return { provider: 'NONE', availableGateways: [], source: 'NONE' };
         }
+        // 2. Company-level Active Payment Integrations (supports 1, 2, or all 3 active gateways)
+        if (ctx.companyId) {
+            const integrations = await database_1.default.companyIntegration.findMany({
+                where: {
+                    companyId: ctx.companyId,
+                    status: 'Active',
+                    provider: { in: ['AUTHORIZE_NET', 'STRIPE', 'RAZORPAY'] },
+                },
+            });
+            const availableGateways = integrations
+                .filter((i) => i.accountSid && i.encryptedAuthToken && i.encryptionIv)
+                .map((i) => {
+                const provider = i.provider;
+                return {
+                    provider,
+                    source: 'COMPANY',
+                    propertyId: property?.id,
+                    propertyName: property?.name,
+                    ...(provider === 'RAZORPAY' ? { keyId: i.accountSid } : {}),
+                    ...(provider === 'STRIPE' ? { publishableKey: i.accountSid } : {}),
+                    ...(provider === 'AUTHORIZE_NET' ? { apiLoginId: i.accountSid } : {}),
+                };
+            });
+            if (availableGateways.length > 0) {
+                return {
+                    ...availableGateways[0],
+                    availableGateways,
+                };
+            }
+        }
+        return { provider: 'NONE', availableGateways: [], source: 'NONE' };
+    }
+    /**
+     * Create Razorpay Order via live Razorpay API using strictly Property or Company credentials (NO .env fallback)
+     */
+    async createRazorpayOrder(amount, currency = 'USD', companyId, propertyId, user) {
+        if (!Number.isFinite(amount) || amount <= 0) {
+            throw new appError_1.AppError('Valid payment amount is required.', 400, 'VALIDATION_ERROR');
+        }
+        const creds = await this.resolveProviderCredentials('RAZORPAY', companyId, propertyId, user);
         const amountInPaise = Math.round(amount * 100);
-        const authHeader = Buffer.from(`${keyId}:${keySecret}`).toString('base64');
+        const authHeader = Buffer.from(`${creds.publicKey}:${creds.secretKey}`).toString('base64');
         const res = await fetch('https://api.razorpay.com/v1/orders', {
             method: 'POST',
             headers: {
@@ -203,58 +242,183 @@ class PaymentService {
             orderId: order.id,
             amount: order.amount,
             currency: order.currency,
-            keyId,
+            keyId: creds.publicKey,
         };
     }
     /**
-     * Verify Razorpay Payment Signature and process DB payment
+     * Verify Razorpay Payment Signature (mandatory) and save DB payment only on valid verification
      */
     async verifyRazorpayPayment(data) {
-        let keySecret = process.env.RAZORPAY_KEY_SECRET || '';
-        // Check Property first
-        if (data.propertyId) {
-            const prop = await database_1.default.property.findUnique({ where: { id: data.propertyId } });
-            if (prop &&
-                prop.paymentProvider === 'RAZORPAY' &&
-                prop.paymentStatus === 'Active' &&
-                prop.encryptedPaymentToken &&
-                prop.paymentTokenIv) {
-                try {
-                    keySecret = (0, crypto_1.decrypt)(prop.encryptedPaymentToken, prop.paymentTokenIv);
-                }
-                catch (e) {
-                    console.error('Failed to decrypt Property Razorpay Secret for verification', e);
-                }
-            }
+        if (!data.razorpayOrderId || !data.razorpayPaymentId || !data.razorpaySignature) {
+            throw new appError_1.AppError('Missing Razorpay payment verification parameters.', 400, 'SIGNATURE_INVALID');
         }
-        // Fallback to Company
-        if (!keySecret && data.companyId) {
-            const integration = await database_1.default.companyIntegration.findFirst({
-                where: { companyId: data.companyId, provider: 'RAZORPAY', status: 'Active' },
-            });
-            if (integration && integration.encryptedAuthToken && integration.encryptionIv) {
-                try {
-                    keySecret = (0, crypto_1.decrypt)(integration.encryptedAuthToken, integration.encryptionIv);
-                }
-                catch (e) {
-                    console.error('Failed to decrypt Razorpay Key Secret for verification', e);
-                }
-            }
-        }
-        if (keySecret) {
-            const expectedSignature = crypto
-                .createHmac('sha256', keySecret)
-                .update(`${data.razorpayOrderId}|${data.razorpayPaymentId}`)
-                .digest('hex');
-            if (expectedSignature !== data.razorpaySignature) {
-                throw new appError_1.AppError('Invalid Razorpay signature. Transaction failed.', 400, 'SIGNATURE_INVALID');
-            }
+        const creds = await this.resolveProviderCredentials('RAZORPAY', data.companyId, data.propertyId, {
+            email: data.userEmail,
+            roleName: data.userRole,
+        });
+        const expectedSignature = crypto
+            .createHmac('sha256', creds.secretKey)
+            .update(`${data.razorpayOrderId}|${data.razorpayPaymentId}`)
+            .digest('hex');
+        if (expectedSignature !== data.razorpaySignature) {
+            throw new appError_1.AppError('Invalid Razorpay signature. Transaction failed.', 400, 'SIGNATURE_INVALID');
         }
         return this.processPayment({
             amount: data.amount,
-            paymentMethod: 'Razorpay',
-            referenceNumber: data.razorpayPaymentId,
-            companyId: data.companyId,
+            paymentMethod: 'CreditCard',
+            referenceNumber: `RAZORPAY-${data.razorpayPaymentId}`,
+            createdBy: 'Tenant Portal (Razorpay)',
+            gatewayVerified: true,
+            companyId: creds.companyId || data.companyId,
+            propertyId: creds.propertyId || data.propertyId,
+            userEmail: data.userEmail,
+            userRole: data.userRole,
+        });
+    }
+    /**
+     * Create Stripe Checkout Session using strictly Property or Company credentials (NO .env fallback)
+     */
+    async createStripeCheckoutSession(data) {
+        if (!Number.isFinite(data.amount) || data.amount <= 0) {
+            throw new appError_1.AppError('Valid payment amount is required.', 400, 'VALIDATION_ERROR');
+        }
+        const creds = await this.resolveProviderCredentials('STRIPE', data.companyId, data.propertyId, data.user);
+        const unitAmount = Math.round(Number(data.amount) * 100);
+        const label = creds.propertyName ? `Rent Payment - ${creds.propertyName}` : 'Rent Payment';
+        const params = new URLSearchParams();
+        params.append('mode', 'payment');
+        params.append('payment_method_types[0]', 'card');
+        params.append('line_items[0][price_data][currency]', 'usd');
+        params.append('line_items[0][price_data][unit_amount]', String(unitAmount));
+        params.append('line_items[0][price_data][product_data][name]', label);
+        params.append('line_items[0][quantity]', '1');
+        params.append('success_url', data.successUrl);
+        params.append('cancel_url', data.cancelUrl);
+        if (data.user?.email) {
+            params.append('customer_email', data.user.email);
+        }
+        const res = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${creds.secretKey}`,
+                'Content-Type': 'application/x-www-form-urlencoded',
+            },
+            body: params.toString(),
+        });
+        const session = await res.json().catch(() => ({}));
+        if (!res.ok || !session?.id || !session?.url) {
+            throw new appError_1.AppError(session?.error?.message || 'Failed to initiate Stripe checkout session.', 400, 'STRIPE_SESSION_FAILED');
+        }
+        return {
+            sessionId: session.id,
+            url: session.url,
+            publishableKey: creds.publicKey,
+        };
+    }
+    /**
+     * Verify Stripe Checkout Session with Stripe API before recording RentPayment
+     */
+    async verifyStripeSession(data) {
+        const cleanId = (data.sessionId || '').trim();
+        if (!cleanId) {
+            throw new appError_1.AppError('Stripe checkout session ID is required.', 400, 'VALIDATION_ERROR');
+        }
+        const creds = await this.resolveProviderCredentials('STRIPE', data.companyId, data.propertyId, {
+            email: data.userEmail,
+            roleName: data.userRole,
+        });
+        const res = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(cleanId)}`, {
+            method: 'GET',
+            headers: {
+                'Authorization': `Bearer ${creds.secretKey}`,
+            },
+        });
+        const session = await res.json().catch(() => ({}));
+        if (!res.ok || !session?.id) {
+            throw new appError_1.AppError(session?.error?.message || 'Failed to verify Stripe session.', 400, 'STRIPE_VERIFY_FAILED');
+        }
+        if (session.payment_status !== 'paid') {
+            throw new appError_1.AppError('Stripe payment has not been completed or paid.', 400, 'PAYMENT_NOT_PAID');
+        }
+        const verifiedAmount = Math.round(((Number(session.amount_total) || 0) / 100) * 100) / 100;
+        const stripeTxId = typeof session.payment_intent === 'string' && session.payment_intent
+            ? session.payment_intent
+            : session.id;
+        return this.processPayment({
+            amount: verifiedAmount,
+            paymentMethod: 'CreditCard',
+            referenceNumber: `STRIPE-${stripeTxId}`,
+            createdBy: 'Tenant Portal (Stripe)',
+            gatewayVerified: true,
+            companyId: creds.companyId || data.companyId,
+            propertyId: creds.propertyId || data.propertyId,
+            userEmail: data.userEmail,
+            userRole: data.userRole,
+        });
+    }
+    /**
+     * Generate Authorize.Net Accept Hosted Token using Property or Company credentials (NO .env fallback)
+     */
+    async createAuthorizeNetHostedToken(data) {
+        if (!Number.isFinite(data.amount) || data.amount <= 0) {
+            throw new appError_1.AppError('Valid payment amount is required.', 400, 'VALIDATION_ERROR');
+        }
+        const creds = await this.resolveProviderCredentials('AUTHORIZE_NET', data.companyId, data.propertyId, data.user);
+        const isMobile = data.platform === 'mobile';
+        const apiPrefix = data.apiPrefix || '/api/v1';
+        const useBackendCommunicator = isMobile || (!process.env.FRONTEND_URL && !data.requestOrigin);
+        const hosted = await authorizeNet_service_1.authorizeNetService.getHostedPaymentToken({
+            amount: Number(data.amount),
+            planName: creds.propertyName || 'Rent Payment',
+            description: creds.propertyName ? `Rent Payment - ${creds.propertyName}` : 'Monthly Rent Payment',
+            buttonText: 'Pay Rent Now',
+            returnBaseUrl: process.env.FRONTEND_URL || data.requestOrigin,
+            credentials: {
+                apiLoginId: creds.publicKey,
+                transactionKey: creds.secretKey,
+            },
+            ...(useBackendCommunicator && data.backendOrigin
+                ? {
+                    communicatorUrl: `${data.backendOrigin}${apiPrefix}/auth/iframe-communicator`,
+                    returnUrl: `${data.backendOrigin}${apiPrefix}/auth/hosted-return?action=return`,
+                    cancelUrl: `${data.backendOrigin}${apiPrefix}/auth/hosted-return?action=cancel`,
+                }
+                : {}),
+        });
+        return {
+            token: hosted.token,
+            hostedUrl: hosted.hostedUrl,
+            environment: hosted.environment,
+            apiLoginId: creds.publicKey,
+        };
+    }
+    /**
+     * Verify Authorize.Net transaction with merchant's own credentials before recording RentPayment
+     */
+    async verifyAuthorizeNetPayment(data) {
+        const cleanTxId = (data.transactionId || '').trim();
+        if (!cleanTxId) {
+            throw new appError_1.AppError('Authorize.Net transaction ID is required.', 400, 'VALIDATION_ERROR');
+        }
+        const creds = await this.resolveProviderCredentials('AUTHORIZE_NET', data.companyId, data.propertyId, {
+            email: data.userEmail,
+            roleName: data.userRole,
+        });
+        const verifyResult = await authorizeNet_service_1.authorizeNetService.verifyTransaction(cleanTxId, data.amount > 0 ? data.amount : undefined, {
+            apiLoginId: creds.publicKey,
+            transactionKey: creds.secretKey,
+        });
+        if (!verifyResult.success) {
+            throw new appError_1.AppError(`Payment verification failed: ${verifyResult.message}`, 400, 'PAYMENT_FAILED');
+        }
+        return this.processPayment({
+            amount: verifyResult.amount || data.amount,
+            paymentMethod: 'CreditCard',
+            referenceNumber: `AUTHNET-${cleanTxId}`,
+            createdBy: 'Tenant Portal (Authorize.Net)',
+            gatewayVerified: true,
+            companyId: creds.companyId || data.companyId,
+            propertyId: creds.propertyId || data.propertyId,
             userEmail: data.userEmail,
             userRole: data.userRole,
         });
@@ -298,8 +462,39 @@ class PaymentService {
                 },
             },
         };
+        const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(companyId);
+        const filterActivePayments = (payments) => (payments || []).filter((p) => {
+            if (p.propertyId && (softDeleted.properties.has(p.propertyId) || softDeleted.inactiveProperties.has(p.propertyId)))
+                return false;
+            if (p.unitId && softDeleted.units.has(p.unitId))
+                return false;
+            if (p.tenantId && softDeleted.tenants.has(p.tenantId))
+                return false;
+            const uNum = p.unit?.unitNumber || p.unitNumber;
+            if ((0, restoreBinFilter_1.isDeletedUnitRecord)(softDeleted, p.propertyId, uNum))
+                return false;
+            if (p.property?.status === 'Deleted' || p.property?.status === 'Inactive')
+                return false;
+            if (String(p.unit?.status || '') === 'Deleted')
+                return false;
+            if (p.tenant?.status === 'Inactive')
+                return false;
+            return true;
+        });
+        const attachAllocations = async (list) => {
+            const ids = list.map((p) => p.id).filter(Boolean);
+            const allocMap = await (0, invoiceReconciliation_service_1.getAllocationsForPayments)(ids);
+            return list.map((p) => {
+                const allocations = allocMap.get(p.id) || [];
+                return {
+                    ...p,
+                    allocations,
+                    invoiceId: allocations[0]?.invoiceId || p.invoiceId || null,
+                };
+            });
+        };
         try {
-            return await database_1.default.rentPayment.findMany({
+            const payments = await database_1.default.rentPayment.findMany({
                 where: cleanWhereClause,
                 include: {
                     tenant: true,
@@ -311,6 +506,7 @@ class PaymentService {
                     paidDate: 'desc',
                 },
             });
+            return attachAllocations(filterActivePayments(payments));
         }
         catch (err) {
             if (err?.message?.includes('Field') || err?.message?.includes('Inconsistent query result')) {
@@ -334,13 +530,14 @@ class PaymentService {
                 const propMap = new Map(properties.map((p) => [p.id, p]));
                 const unitMap = new Map(units.map((u) => [u.id, u]));
                 const leaseMap = new Map(leases.map((l) => [l.id, l]));
-                return rawPayments.map((p) => ({
+                const hydrated = rawPayments.map((p) => ({
                     ...p,
                     tenant: (p.tenantId && tenantMap.get(p.tenantId)) || null,
                     property: (p.propertyId && propMap.get(p.propertyId)) || null,
                     unit: (p.unitId && unitMap.get(p.unitId)) || null,
                     lease: (p.leaseId && leaseMap.get(p.leaseId)) || null,
                 }));
+                return attachAllocations(filterActivePayments(hydrated));
             }
             throw err;
         }
@@ -350,17 +547,19 @@ class PaymentService {
         let propertyId = data.propertyId;
         let unitId = data.unitId;
         let leaseId = data.leaseId;
-        // 1. Verify tenant exists or find first tenant
+        // 1. Verify tenant exists (strictly isolated to companyId)
         let tenant = null;
         if (data.userRole === 'Tenant' && data.userEmail) {
-            tenant = await database_1.default.tenant.findFirst({
-                where: { email: data.userEmail },
-            });
-            // Ensure online gateway is configured for Tenant direct payment
-            const activeGateway = await this.getActiveGateway(data.companyId, propertyId || tenant?.propertyId || tenant?.unit?.propertyId, { roleName: 'Tenant', email: data.userEmail });
-            if (!activeGateway || activeGateway.provider === 'MANUAL' || activeGateway.provider === 'COMPANY_DEFAULT') {
-                throw new appError_1.AppError('Online payment gateway is not configured yet. Please contact your property manager to enable online payments.', 400, 'GATEWAY_NOT_CONFIGURED');
+            if (!data.gatewayVerified) {
+                throw new appError_1.AppError('Tenants must complete rent payment through an active verified online payment gateway.', 403, 'GATEWAY_VERIFICATION_REQUIRED');
             }
+            tenant = await database_1.default.tenant.findFirst({
+                where: {
+                    email: data.userEmail,
+                    ...(data.companyId ? { companyId: data.companyId } : {}),
+                },
+                include: { unit: true },
+            });
         }
         if (tenant) {
             tenantId = tenant.id;
@@ -401,13 +600,13 @@ class PaymentService {
                     tenantId = unitLease.tenantId;
             }
         }
-        // 3. Ensure unitId points to a REAL Unit record
+        // 3. Ensure unitId points to a REAL Unit record within the same company
         let unit = unitId ? await database_1.default.unit.findUnique({ where: { id: unitId } }) : null;
         if (!unit && propertyId) {
             unit = await database_1.default.unit.findFirst({ where: { propertyId } });
         }
-        if (!unit) {
-            unit = await database_1.default.unit.findFirst();
+        if (!unit && data.companyId) {
+            unit = await database_1.default.unit.findFirst({ where: { property: { companyId: data.companyId } } });
         }
         if (unit) {
             unitId = unit.id;
@@ -453,6 +652,22 @@ class PaymentService {
         if (!leaseId || !propertyId || !unitId || !tenantId) {
             throw new Error('Cannot process payment: Valid Tenant, Property, Unit, and Lease are required.');
         }
+        const requestedAllocations = Array.isArray(data.invoiceAllocations) && data.invoiceAllocations.length > 0
+            ? data.invoiceAllocations
+                .filter((a) => a?.invoiceId)
+                .map((a) => ({
+                invoiceId: String(a.invoiceId),
+                ...(a.amount !== undefined ? { amount: Number(a.amount) } : {}),
+            }))
+            : Array.isArray(data.invoiceIds) && data.invoiceIds.length > 0
+                ? data.invoiceIds.filter(Boolean).map((id) => ({ invoiceId: String(id) }))
+                : data.invoiceId
+                    ? [{ invoiceId: String(data.invoiceId) }]
+                    : [];
+        if (data.requireInvoice && requestedAllocations.length === 0) {
+            throw new appError_1.AppError('Please select at least one unpaid invoice before recording this payment.', 400, 'INVOICE_REQUIRED');
+        }
+        await (0, invoiceReconciliation_service_1.ensurePaymentAllocationsTable)();
         const refNum = data.referenceNumber || `REF-${Date.now()}`;
         return database_1.default.$transaction(async (tx) => {
             const existingPayment = await tx.rentPayment.findFirst({
@@ -461,14 +676,55 @@ class PaymentService {
             if (existingPayment) {
                 throw new appError_1.AppError(`A payment with reference number "${refNum}" has already been processed.`, 400, 'DUPLICATE_PAYMENT');
             }
+            if (requestedAllocations.length > 0) {
+                const requestedIds = Array.from(new Set(requestedAllocations.map((a) => a.invoiceId)));
+                const selectedInvoices = await tx.invoice.findMany({
+                    where: {
+                        id: { in: requestedIds },
+                        tenantId,
+                        ...(data.companyId ? { companyId: data.companyId } : {}),
+                        status: { notIn: ['Void', 'Cancelled'] },
+                    },
+                });
+                if (selectedInvoices.length !== requestedIds.length) {
+                    throw new appError_1.AppError('One or more selected invoices do not belong to this tenant or cannot receive payment.', 400, 'INVALID_INVOICE_SELECTION');
+                }
+                const totalAvailableBalance = selectedInvoices.reduce((sum, inv) => {
+                    const invAmt = Number(inv.amount || 0);
+                    const invPaid = Number(inv.paidAmount || 0);
+                    const bal = inv.balance !== undefined && inv.balance !== null
+                        ? Math.max(0, Number(inv.balance))
+                        : Math.max(0, invAmt - invPaid);
+                    return sum + bal;
+                }, 0);
+                if (totalAvailableBalance <= 0.005) {
+                    throw new appError_1.AppError('Selected invoice(s) are already fully paid.', 400, 'INVOICE_ALREADY_PAID');
+                }
+                if (Number(data.amount) > totalAvailableBalance + 0.01) {
+                    throw new appError_1.AppError(`Payment amount ($${Number(data.amount).toLocaleString()}) exceeds selected invoice balance ($${(Math.round(totalAvailableBalance * 100) / 100).toLocaleString()}).`, 400, 'AMOUNT_EXCEEDS_INVOICES');
+                }
+            }
             const createdByValue = data.createdBy || (data.userRole === 'Tenant' ? 'Tenant Portal' : 'Manager');
             // Sanitize paymentMethod and status into strictly valid Prisma enums
+            const validEnums = ['ACH', 'CreditCard', 'DebitCard', 'BankTransfer', 'WireTransfer', 'Cash', 'Check', 'MoneyOrder', 'Zelle', 'Offline', 'Offline_Partial'];
             let normalizedMethod = data.paymentMethod || 'ACH';
             if (normalizedMethod === 'Offline (Partial)' || normalizedMethod === 'Offline_Partial') {
                 normalizedMethod = 'Offline_Partial';
             }
             else if (normalizedMethod === 'Offline') {
                 normalizedMethod = 'Offline';
+            }
+            else if (normalizedMethod === 'Credit Card') {
+                normalizedMethod = 'CreditCard';
+            }
+            else if (normalizedMethod === 'Debit Card') {
+                normalizedMethod = 'DebitCard';
+            }
+            else if (normalizedMethod === 'Bank Transfer') {
+                normalizedMethod = 'BankTransfer';
+            }
+            else if (!validEnums.includes(normalizedMethod)) {
+                normalizedMethod = 'CreditCard';
             }
             let normalizedStatus = 'Paid';
             if (data.status === 'Partially Paid' || data.status === 'PartiallyPaid' || normalizedMethod === 'Offline_Partial') {
@@ -560,65 +816,15 @@ class PaymentService {
                     message: `Hello ${tenant.firstName}, your payment of $${payment.amount.toLocaleString()} has been received and processed. Reference ID: ${payment.referenceNumber}. Thank you!`,
                 }).catch((err) => console.error('WhatsApp dispatch warning:', err));
             }
-            if (data.invoiceId) {
-                const targetInvoice = await tx.invoice.findUnique({
-                    where: { id: String(data.invoiceId) },
-                });
-                if (targetInvoice) {
-                    const payAmt = Number(data.amount || 0);
-                    const invAmt = Number(targetInvoice.amount || 0);
-                    const currentPaid = Number(targetInvoice.paidAmount || 0);
-                    const currentBal = Number(targetInvoice.balance ?? Math.max(0, invAmt - currentPaid));
-                    // If the invoice was created concurrently with paidAmount already set to this payment amount, do not double-count
-                    const isAlreadyPreApplied = Math.abs(currentPaid - payAmt) < 0.01 &&
-                        Math.abs(currentBal - Math.max(0, invAmt - payAmt)) < 0.01;
-                    const newPaid = isAlreadyPreApplied ? currentPaid : Math.min(invAmt, currentPaid + payAmt);
-                    const newBal = Math.max(0, invAmt - newPaid);
-                    const newStatus = newBal <= 0 ? 'Paid' : newPaid > 0 ? 'Partially Paid' : targetInvoice.status;
-                    await tx.invoice.update({
-                        where: { id: targetInvoice.id },
-                        data: {
-                            paidAmount: newPaid,
-                            balance: newBal,
-                            status: newStatus,
-                        },
-                    });
+            if (requestedAllocations.length > 0) {
+                const resolvedAllocations = await (0, invoiceReconciliation_service_1.buildResolvedAllocations)(tx, tenantId, payment.companyId || data.companyId || null, Number(data.amount), requestedAllocations);
+                if (resolvedAllocations.length > 0) {
+                    await (0, invoiceReconciliation_service_1.savePaymentAllocations)(tx, payment.id, tenantId, payment.companyId || data.companyId || null, resolvedAllocations);
                 }
             }
-            else {
-                const unpaidInvoices = await tx.invoice.findMany({
-                    where: { tenantId, status: { in: ['Sent', 'Overdue', 'Partially Paid', 'Unpaid', 'Draft'] } },
-                    orderBy: { dueDate: 'asc' },
-                });
-                let remainingAmount = Number(data.amount);
-                for (const invoice of unpaidInvoices) {
-                    if (remainingAmount <= 0)
-                        break;
-                    const currentBalance = invoice.balance || 0;
-                    if (remainingAmount >= currentBalance) {
-                        await tx.invoice.update({
-                            where: { id: invoice.id },
-                            data: {
-                                paidAmount: { increment: currentBalance },
-                                balance: 0,
-                                status: 'Paid',
-                            },
-                        });
-                        remainingAmount -= currentBalance;
-                    }
-                    else {
-                        await tx.invoice.update({
-                            where: { id: invoice.id },
-                            data: {
-                                paidAmount: { increment: remainingAmount },
-                                balance: { decrement: remainingAmount },
-                                status: 'Partially Paid',
-                            },
-                        });
-                        remainingAmount = 0;
-                    }
-                }
-            }
+            await (0, invoiceReconciliation_service_1.reconcileTenantInvoices)(tenantId, tx, {
+                companyId: payment.companyId || data.companyId || null,
+            });
             // Update Checking Account (Asset)
             const checkingAccount = await tx.coAAccount.findFirst({
                 where: data.companyId
@@ -665,7 +871,13 @@ class PaymentService {
         if (!payment) {
             throw new appError_1.AppError('Payment record not found.', 404, 'NOT_FOUND');
         }
-        return payment;
+        const allocMap = await (0, invoiceReconciliation_service_1.getAllocationsForPayments)([payment.id]);
+        const allocations = allocMap.get(payment.id) || [];
+        return {
+            ...payment,
+            allocations,
+            invoiceId: allocations[0]?.invoiceId || null,
+        };
     }
     async updatePayment(id, data, companyId) {
         const whereClause = { id };
@@ -697,6 +909,7 @@ class PaymentService {
             updateData.referenceNumber = data.referenceNumber;
         if (data.status !== undefined)
             updateData.status = data.status;
+        await (0, invoiceReconciliation_service_1.ensurePaymentAllocationsTable)();
         return database_1.default.$transaction(async (tx) => {
             if (data.amount !== undefined && Number(data.amount) !== existingPayment.amount) {
                 const diff = Number(data.amount) - existingPayment.amount;
@@ -722,36 +935,8 @@ class PaymentService {
                         data: { balance: { increment: diff } },
                     });
                 }
-                // Sync associated invoice balance & status if any (match by invoiceId or dueDate month first)
-                const payMonth = existingPayment.dueDate
-                    ? new Date(existingPayment.dueDate).toISOString().slice(0, 7)
-                    : existingPayment.paidDate
-                        ? new Date(existingPayment.paidDate).toISOString().slice(0, 7)
-                        : '';
-                const tenantInvoices = await tx.invoice.findMany({
-                    where: {
-                        tenantId: existingPayment.tenantId,
-                    },
-                    orderBy: { createdAt: 'desc' },
-                });
-                const linkedInvoice = (data.invoiceId && tenantInvoices.find((inv) => inv.id === data.invoiceId)) ||
-                    (payMonth && tenantInvoices.find((inv) => String(inv.dueDate || '').slice(0, 7) === payMonth)) ||
-                    tenantInvoices[0];
-                if (linkedInvoice) {
-                    const newPaidAmount = Math.max(0, (linkedInvoice.paidAmount || 0) + diff);
-                    const newBalance = Math.max(0, linkedInvoice.amount - newPaidAmount);
-                    const newStatus = newBalance <= 0 ? 'Paid' : (newPaidAmount > 0 ? 'Partially Paid' : 'Overdue');
-                    await tx.invoice.update({
-                        where: { id: linkedInvoice.id },
-                        data: {
-                            paidAmount: newPaidAmount,
-                            balance: newBalance,
-                            status: newStatus,
-                        },
-                    });
-                }
             }
-            return tx.rentPayment.update({
+            const updatedPayment = await tx.rentPayment.update({
                 where: { id },
                 data: updateData,
                 include: {
@@ -761,6 +946,20 @@ class PaymentService {
                     lease: true,
                 },
             });
+            if (existingPayment.tenantId) {
+                const explicitAllocs = Array.isArray(data.invoiceAllocations) && data.invoiceAllocations.length > 0
+                    ? data.invoiceAllocations
+                    : Array.isArray(data.invoiceIds) && data.invoiceIds.length > 0
+                        ? data.invoiceIds.map((invId) => ({ invoiceId: String(invId) }))
+                        : data.invoiceId
+                            ? [{ invoiceId: String(data.invoiceId) }]
+                            : undefined;
+                await (0, invoiceReconciliation_service_1.syncEditedPaymentAllocations)(tx, id, existingPayment.tenantId, companyId || existingPayment.companyId || null, Number(updatedPayment.amount), explicitAllocs);
+                await (0, invoiceReconciliation_service_1.reconcileTenantInvoices)(existingPayment.tenantId, tx, {
+                    companyId: companyId || existingPayment.companyId || null,
+                });
+            }
+            return updatedPayment;
         }, {
             maxWait: 10000,
             timeout: 30000,
@@ -776,52 +975,18 @@ class PaymentService {
         if (!payment) {
             throw new appError_1.AppError('Payment record not found.', 404, 'NOT_FOUND');
         }
+        await (0, invoiceReconciliation_service_1.ensurePaymentAllocationsTable)();
         return database_1.default.$transaction(async (tx) => {
-            const payMonth = payment.dueDate
-                ? (0, billingAutomation_service_1.getNewYorkDateStr)(payment.dueDate).slice(0, 7)
-                : payment.paidDate
-                    ? (0, billingAutomation_service_1.getNewYorkDateStr)(payment.paidDate).slice(0, 7)
-                    : '';
-            const rawTenantInvoices = await tx.invoice.findMany({
-                where: { tenantId: payment.tenantId },
-                orderBy: { dueDate: 'desc' },
-            });
-            // Prioritize the invoice matching this payment's billing month first
-            const tenantInvoices = payMonth
-                ? [
-                    ...rawTenantInvoices.filter((inv) => String(inv.dueDate || '').slice(0, 7) === payMonth),
-                    ...rawTenantInvoices.filter((inv) => String(inv.dueDate || '').slice(0, 7) !== payMonth),
-                ]
-                : rawTenantInvoices;
-            let amountToRevert = payment.amount;
-            for (const invoice of tenantInvoices) {
-                if (amountToRevert <= 0)
-                    break;
-                if (invoice.paidAmount > 0) {
-                    const revertFromInvoice = Math.min(amountToRevert, invoice.paidAmount);
-                    const newPaidAmount = invoice.paidAmount - revertFromInvoice;
-                    const newBalance = invoice.balance + revertFromInvoice;
-                    const newStatus = newPaidAmount === 0 ? 'Overdue' : 'Partially Paid';
-                    await tx.invoice.update({
-                        where: { id: invoice.id },
-                        data: {
-                            paidAmount: newPaidAmount,
-                            balance: newBalance,
-                            status: newStatus,
-                        },
-                    });
-                    amountToRevert -= revertFromInvoice;
-                }
-            }
             const checkingAccount = await tx.coAAccount.findFirst({
                 where: companyId
                     ? { companyId, OR: [{ accountCode: '1010' }, { type: 'Asset' }] }
                     : { OR: [{ accountCode: '1010' }, { type: 'Asset' }] },
             });
             if (checkingAccount) {
+                const nextAssetBal = Math.max(0, Math.round((Number(checkingAccount.balance || 0) - Number(payment.amount || 0)) * 100) / 100);
                 await tx.coAAccount.update({
                     where: { id: checkingAccount.id },
-                    data: { balance: { decrement: payment.amount } },
+                    data: { balance: nextAssetBal },
                 });
             }
             const incomeAccount = await tx.coAAccount.findFirst({
@@ -830,14 +995,21 @@ class PaymentService {
                     : { OR: [{ accountCode: '4010' }, { type: 'Revenue' }] },
             });
             if (incomeAccount) {
+                const nextRevBal = Math.max(0, Math.round((Number(incomeAccount.balance || 0) - Number(payment.amount || 0)) * 100) / 100);
                 await tx.coAAccount.update({
                     where: { id: incomeAccount.id },
-                    data: { balance: { decrement: payment.amount } },
+                    data: { balance: nextRevBal },
                 });
             }
+            await (0, invoiceReconciliation_service_1.deleteAllocationsForPayment)(tx, payment.id);
             await tx.rentPayment.delete({
                 where: { id: payment.id },
             });
+            if (payment.tenantId) {
+                await (0, invoiceReconciliation_service_1.reconcileTenantInvoices)(payment.tenantId, tx, {
+                    companyId: companyId || payment.companyId || null,
+                });
+            }
             return { message: 'Payment deleted successfully.' };
         }, {
             maxWait: 10000,

@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.integrationService = exports.IntegrationService = void 0;
 const database_1 = __importDefault(require("../config/database"));
 const crypto_1 = require("../utils/crypto");
+const authorizeNet_service_1 = require("./authorizeNet.service");
 class IntegrationService {
     /**
      * Fetch all integrations for a company (with sensitive tokens masked)
@@ -220,12 +221,10 @@ class IntegrationService {
             }
         }
         else if (provider === 'AUTHORIZE_NET') {
-            if (credentials.accountSid.length > 5 && rawToken.length > 5) {
-                return { success: true, message: 'Authorize.Net verification successful! API Login ID & Transaction Key match sandbox validation.' };
-            }
-            else {
-                return { success: false, message: 'Invalid Authorize.Net credentials length. Please check inputs.' };
-            }
+            return authorizeNet_service_1.authorizeNetService.testMerchantCredentials({
+                apiLoginId: credentials.accountSid,
+                transactionKey: rawToken,
+            });
         }
         else if (provider === 'RAZORPAY') {
             try {

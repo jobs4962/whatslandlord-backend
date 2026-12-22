@@ -10,6 +10,8 @@ const env_1 = require("../config/env");
 const notification_helper_1 = require("../services/notification.helper");
 const email_service_1 = require("../services/email.service");
 const billingAutomation_service_1 = require("../services/billingAutomation.service");
+const restoreBinFilter_1 = require("../utils/restoreBinFilter");
+const invoiceReconciliation_service_1 = require("../services/invoiceReconciliation.service");
 class InvoiceController {
     async getAll(req, res, next) {
         try {
@@ -73,7 +75,9 @@ class InvoiceController {
                     orderBy: { createdAt: 'desc' },
                 });
             });
-            const formatted = invoices.map((inv) => {
+            const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(companyId);
+            const formatted = invoices
+                .map((inv) => {
                 let tName = inv.tenantName;
                 let pName = inv.propertyName;
                 let uNum = inv.unitNumber;
@@ -111,6 +115,19 @@ class InvoiceController {
                         }
                     })(),
                 };
+            })
+                .filter((inv) => {
+                if (softDeleted.invoices.has(inv.id))
+                    return false;
+                if (inv.propertyId && (softDeleted.properties.has(inv.propertyId) || softDeleted.inactiveProperties.has(inv.propertyId)))
+                    return false;
+                if (inv.tenantId && softDeleted.tenants.has(inv.tenantId))
+                    return false;
+                if (inv.tenant?.unitId && softDeleted.units.has(inv.tenant.unitId))
+                    return false;
+                if ((0, restoreBinFilter_1.isDeletedUnitRecord)(softDeleted, inv.propertyId, inv.unitNumber))
+                    return false;
+                return true;
             });
             return (0, apiResponse_1.sendSuccess)({ res, data: formatted });
         }
@@ -164,7 +181,8 @@ class InvoiceController {
                 }
             }
             const parsedDueDate = dueDate ? new Date(dueDate) : new Date();
-            const invoice = await database_1.default.invoice.create({
+            await (0, invoiceReconciliation_service_1.ensurePaymentAllocationsTable)();
+            let invoice = await database_1.default.invoice.create({
                 data: {
                     tenantId: tenantId || 'default',
                     tenantName: tenantName || 'Unknown Tenant',
@@ -181,6 +199,15 @@ class InvoiceController {
                     companyId,
                 },
             });
+            if (invoice.tenantId && invoice.tenantId !== 'default') {
+                await (0, invoiceReconciliation_service_1.reconcileTenantInvoices)(invoice.tenantId, database_1.default, {
+                    companyId: invoice.companyId || companyId || null,
+                    skipIfNoPayments: true,
+                });
+                const refreshed = await database_1.default.invoice.findUnique({ where: { id: invoice.id } }).catch(() => null);
+                if (refreshed)
+                    invoice = refreshed;
+            }
             if (companyId && invoice.tenantId && invoice.tenantId !== 'default' && invoice.status !== 'Draft') {
                 email_service_1.emailService.sendInvoiceGeneratedEmail(companyId, invoice).catch((err) => {
                     console.error('[Invoice Created Email Trigger] Error:', err);
@@ -208,7 +235,7 @@ class InvoiceController {
                 if (!check)
                     throw new Error('Invoice not found.');
             }
-            const invoice = await database_1.default.invoice.update({
+            let invoice = await database_1.default.invoice.update({
                 where: { id },
                 data: {
                     ...(status && { status }),
@@ -222,6 +249,17 @@ class InvoiceController {
                     }),
                 },
             });
+            if (invoice.tenantId &&
+                invoice.tenantId !== 'default' &&
+                (amount !== undefined || dueDate !== undefined || status === 'Void' || status === 'Cancelled')) {
+                await (0, invoiceReconciliation_service_1.reconcileTenantInvoices)(invoice.tenantId, database_1.default, {
+                    companyId: invoice.companyId || companyId || null,
+                    skipIfNoPayments: true,
+                });
+                const refreshed = await database_1.default.invoice.findUnique({ where: { id: invoice.id } }).catch(() => null);
+                if (refreshed)
+                    invoice = refreshed;
+            }
             if (companyId && invoice.tenantId && invoice.tenantId !== 'default' && status === 'Sent') {
                 email_service_1.emailService.sendInvoiceGeneratedEmail(companyId, invoice).catch((err) => {
                     console.error('[Invoice Update/Sent Email Trigger] Error:', err);
@@ -250,14 +288,21 @@ class InvoiceController {
         try {
             const id = req.params.id;
             const companyId = req.user?.companyId;
-            if (companyId) {
-                const check = await database_1.default.invoice.findFirst({
-                    where: { id, companyId },
-                });
-                if (!check)
-                    throw new Error('Invoice not found.');
+            const existing = await database_1.default.invoice.findFirst({
+                where: companyId ? { id, companyId } : { id },
+            });
+            if (companyId && !existing) {
+                throw new Error('Invoice not found.');
             }
+            await (0, invoiceReconciliation_service_1.ensurePaymentAllocationsTable)();
+            await (0, invoiceReconciliation_service_1.deleteAllocationsForInvoice)(database_1.default, id);
             await database_1.default.invoice.delete({ where: { id } });
+            if (existing?.tenantId && existing.tenantId !== 'default') {
+                await (0, invoiceReconciliation_service_1.reconcileTenantInvoices)(existing.tenantId, database_1.default, {
+                    companyId: existing.companyId || companyId || null,
+                    skipIfNoPayments: true,
+                });
+            }
             return (0, apiResponse_1.sendSuccess)({ res, data: { deleted: true } });
         }
         catch (error) {

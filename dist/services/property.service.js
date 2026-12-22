@@ -9,7 +9,30 @@ const appError_1 = require("../utils/appError");
 const cloudinary_1 = __importDefault(require("../config/cloudinary"));
 const companyHelper_1 = require("../utils/companyHelper");
 const crypto_1 = require("../utils/crypto");
+const restoreBinFilter_1 = require("../utils/restoreBinFilter");
+const permanentDeleteHelper_1 = require("../utils/permanentDeleteHelper");
+const companyLimits_1 = require("../utils/companyLimits");
 class PropertyService {
+    formatPropertyResponse(p, softDeleted) {
+        const activeUnits = Array.isArray(p.units)
+            ? p.units
+                .filter((u) => !softDeleted.units.has(u.id))
+                .map((u) => ({
+                ...u,
+                tenants: Array.isArray(u.tenants)
+                    ? u.tenants.filter((t) => !softDeleted.tenants.has(t.id) && t.status !== 'Inactive')
+                    : u.tenants,
+            }))
+            : p.units;
+        return {
+            ...p,
+            units: activeUnits,
+            owner: p.owner && softDeleted.owners.has(p.owner.id) ? null : p.owner,
+            hasPaymentToken: !!p.encryptedPaymentToken,
+            encryptedPaymentToken: undefined,
+            paymentTokenIv: undefined,
+        };
+    }
     async getAllProperties(companyId, user) {
         if (!companyId && user?.roleName !== 'SuperAdmin' && user?.role !== 'SuperAdmin') {
             if ((user?.roleName === 'Owner' || user?.role === 'Owner') && user?.email) {
@@ -17,6 +40,9 @@ class PropertyService {
                     where: { email: user.email },
                 });
                 if (owner) {
+                    const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(owner.companyId || undefined);
+                    if (softDeleted.owners.has(owner.id))
+                        return [];
                     const properties = await database_1.default.property.findMany({
                         where: { ownerId: owner.id, status: { notIn: ['Inactive', 'Deleted'] } },
                         include: {
@@ -34,22 +60,20 @@ class PropertyService {
                             },
                         },
                     });
-                    return properties.map((p) => ({
-                        ...p,
-                        hasPaymentToken: !!p.encryptedPaymentToken,
-                        encryptedPaymentToken: undefined,
-                        paymentTokenIv: undefined,
-                    }));
+                    return properties
+                        .filter((p) => !softDeleted.properties.has(p.id) && !softDeleted.inactiveProperties.has(p.id))
+                        .map((p) => this.formatPropertyResponse(p, softDeleted));
                 }
             }
             return [];
         }
+        const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(companyId);
         let whereClause = companyId ? { companyId, status: { notIn: ['Inactive', 'Deleted'] } } : { status: { notIn: ['Inactive', 'Deleted'] } };
         if ((user?.roleName === 'Owner' || user?.role === 'Owner') && user?.email) {
             const owner = await database_1.default.owner.findFirst({
                 where: { email: user.email, ...(companyId ? { companyId } : {}) },
             });
-            if (owner) {
+            if (owner && !softDeleted.owners.has(owner.id)) {
                 whereClause.ownerId = owner.id;
             }
             else {
@@ -73,12 +97,11 @@ class PropertyService {
                 },
             },
         });
-        return properties.map((p) => ({
-            ...p,
-            hasPaymentToken: !!p.encryptedPaymentToken,
-            encryptedPaymentToken: undefined,
-            paymentTokenIv: undefined,
-        }));
+        return properties
+            .filter((p) => !softDeleted.properties.has(p.id) &&
+            !softDeleted.inactiveProperties.has(p.id) &&
+            !(p.ownerId && softDeleted.owners.has(p.ownerId)))
+            .map((p) => this.formatPropertyResponse(p, softDeleted));
     }
     async getPropertyById(id, companyId) {
         const prop = await database_1.default.property.findFirst({
@@ -100,26 +123,13 @@ class PropertyService {
         });
         if (!prop)
             throw new appError_1.AppError('Property not found.', 404, 'NOT_FOUND');
-        return {
-            ...prop,
-            hasPaymentToken: !!prop.encryptedPaymentToken,
-            encryptedPaymentToken: undefined,
-            paymentTokenIv: undefined,
-        };
+        const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(companyId || prop.companyId || undefined);
+        return this.formatPropertyResponse(prop, softDeleted);
     }
     async createProperty(data, file) {
         const companyId = await (0, companyHelper_1.getManagerCompanyId)(undefined, data.companyId);
-        if (companyId) {
-            const company = await database_1.default.company.findUnique({ where: { id: companyId } });
-            if (company) {
-                const currentCount = await database_1.default.property.count({
-                    where: { companyId, status: { notIn: ['Inactive', 'Deleted'] } },
-                });
-                const maxLimit = company.maxProperties || 50;
-                if (currentCount >= maxLimit) {
-                    throw new appError_1.AppError(`Property creation limit reached! Your plan (${company.planName}) permits up to ${maxLimit} properties. Please upgrade your subscription plan.`, 403, 'PLAN_LIMIT_EXCEEDED');
-                }
-            }
+        if (companyId && data.status !== 'Inactive' && data.status !== 'Deleted') {
+            await (0, companyLimits_1.assertPropertyLimit)(companyId, 1);
         }
         let ownerId = data.ownerId;
         let ownerExists = false;
@@ -266,16 +276,7 @@ class PropertyService {
         }
         const resolvedCompanyId = await (0, companyHelper_1.getManagerCompanyId)(undefined, companyId);
         if (resolvedCompanyId) {
-            const company = await database_1.default.company.findUnique({ where: { id: resolvedCompanyId } });
-            if (company) {
-                const currentCount = await database_1.default.property.count({
-                    where: { companyId: resolvedCompanyId, status: { notIn: ['Inactive', 'Deleted'] } },
-                });
-                const maxLimit = company.maxProperties || 50;
-                if (currentCount + propertiesList.length > maxLimit) {
-                    throw new appError_1.AppError(`Import exceeds your plan limit! Your plan allows up to ${maxLimit} properties. Current: ${currentCount}, Attempting to import: ${propertiesList.length}. Please upgrade your plan or reduce the import list.`, 403, 'PLAN_LIMIT_EXCEEDED');
-                }
-            }
+            await (0, companyLimits_1.assertPropertyLimit)(resolvedCompanyId, propertiesList.length);
         }
         let companyName = '';
         if (resolvedCompanyId) {
@@ -468,7 +469,7 @@ class PropertyService {
             encryptedPaymentToken = null;
             paymentTokenIv = null;
         }
-        else if (data.paymentAuthToken) {
+        else if (data.paymentAuthToken && data.paymentAuthToken !== '******') {
             try {
                 const encrypted = (0, crypto_1.encrypt)(data.paymentAuthToken);
                 encryptedPaymentToken = encrypted.encryptedText;
@@ -477,6 +478,12 @@ class PropertyService {
             catch (e) {
                 console.error('Failed to encrypt property payment token', e);
             }
+        }
+        const nextStatus = data.status !== undefined ? data.status : prop.status;
+        const wasExcluded = prop.status === 'Inactive' || prop.status === 'Deleted';
+        const willBeCounted = nextStatus !== 'Inactive' && nextStatus !== 'Deleted';
+        if (wasExcluded && willBeCounted) {
+            await (0, companyLimits_1.assertPropertyLimit)(prop.companyId || companyId || undefined, 1);
         }
         const updatedProp = await database_1.default.property.update({
             where: { id },
@@ -547,14 +554,8 @@ class PropertyService {
         }
         // Permanent delete
         return await database_1.default.$transaction(async (tx) => {
-            await tx.invoice.deleteMany({ where: { propertyId: id } });
-            await tx.rentPayment.deleteMany({ where: { propertyId: id } });
-            await tx.ownerDocument.deleteMany({ where: { propertyId: id } });
-            await tx.lease.deleteMany({ where: { propertyId: id } });
-            await tx.workOrder.deleteMany({ where: { propertyId: id } });
-            await tx.unit.deleteMany({ where: { propertyId: id } });
-            await tx.building.deleteMany({ where: { propertyId: id } });
-            return await tx.property.delete({ where: { id } });
+            await (0, permanentDeleteHelper_1.purgePropertyPermanently)(tx, id);
+            return prop;
         });
     }
 }

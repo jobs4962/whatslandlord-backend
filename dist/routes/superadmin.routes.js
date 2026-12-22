@@ -23,8 +23,12 @@ router.put('/plans/:id', (req, res, next) => superadmin_controller_1.superAdminC
 router.delete('/plans/:id', (req, res, next) => superadmin_controller_1.superAdminController.deletePlan(req, res, next));
 // SaaS Invoices
 router.get('/invoices', (req, res, next) => superadmin_controller_1.superAdminController.getInvoices(req, res, next));
+router.get('/payment-history', (req, res, next) => superadmin_controller_1.superAdminController.getPaymentLogs(req, res, next));
 router.post('/invoices', (req, res, next) => superadmin_controller_1.superAdminController.createInvoice(req, res, next));
 router.post('/process-payment', (req, res, next) => superadmin_controller_1.superAdminController.processSubscriptionPayment(req, res, next));
+router.post('/upgrade/accept-hosted-token', (req, res, next) => superadmin_controller_1.superAdminController.initiateUpgradePayment(req, res, next));
+router.post('/upgrade/confirm', (req, res, next) => superadmin_controller_1.superAdminController.confirmUpgradePayment(req, res, next));
+router.post('/upgrade/log-attempt', (req, res, next) => superadmin_controller_1.superAdminController.logUpgradeAttempt(req, res, next));
 router.put('/invoices/:id/status', (req, res, next) => superadmin_controller_1.superAdminController.updateInvoiceStatus(req, res, next));
 // Stats
 router.get('/stats', (req, res, next) => superadmin_controller_1.superAdminController.getStats(req, res, next));

@@ -7,12 +7,20 @@ exports.leaseService = exports.LeaseService = void 0;
 const database_1 = __importDefault(require("../config/database"));
 const auditHelper_1 = require("../utils/auditHelper");
 const appError_1 = require("../utils/appError");
+const restoreBinFilter_1 = require("../utils/restoreBinFilter");
+const permanentDeleteHelper_1 = require("../utils/permanentDeleteHelper");
 class LeaseService {
     async getAllLeases(companyId) {
         if (!companyId)
             return [];
+        const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(companyId);
+        const filterActiveLeases = (leases) => (leases || []).filter((l) => (!l.propertyId || (!softDeleted.properties.has(l.propertyId) && !softDeleted.inactiveProperties.has(l.propertyId))) &&
+            (!l.unitId || !softDeleted.units.has(l.unitId)) &&
+            (!l.tenantId || !softDeleted.tenants.has(l.tenantId)) &&
+            l.unit?.status !== 'Deleted' &&
+            l.tenant?.status !== 'Inactive');
         try {
-            return await database_1.default.lease.findMany({
+            const leases = await database_1.default.lease.findMany({
                 where: {
                     property: {
                         status: { notIn: ['Inactive', 'Deleted'] },
@@ -26,6 +34,7 @@ class LeaseService {
                     unit: true,
                 },
             });
+            return filterActiveLeases(leases);
         }
         catch (err) {
             if (err?.message?.includes('Field') || err?.message?.includes('Inconsistent query result')) {
@@ -48,12 +57,13 @@ class LeaseService {
                 const tenantMap = new Map(existingTenants.map((t) => [t.id, t]));
                 const propertyMap = new Map(existingProperties.map((p) => [p.id, p]));
                 const unitMap = new Map(existingUnits.map((u) => [u.id, u]));
-                return rawLeases.map((l) => ({
+                const hydrated = rawLeases.map((l) => ({
                     ...l,
                     tenant: (l.tenantId && tenantMap.get(l.tenantId)) || null,
                     property: (l.propertyId && propertyMap.get(l.propertyId)) || null,
                     unit: (l.unitId && unitMap.get(l.unitId)) || null,
                 }));
+                return filterActiveLeases(hydrated);
             }
             throw err;
         }
@@ -156,16 +166,21 @@ class LeaseService {
         });
     }
     async deleteLease(id, companyId) {
+        let targetLease = null;
         if (companyId) {
-            const lease = await database_1.default.lease.findFirst({
+            targetLease = await database_1.default.lease.findFirst({
                 where: { id, companyId },
             });
-            if (!lease)
+            if (!targetLease)
                 throw new appError_1.AppError('Lease not found.', 404, 'NOT_FOUND');
         }
-        return database_1.default.lease.delete({
-            where: { id },
+        else {
+            targetLease = await database_1.default.lease.findUnique({ where: { id } });
+        }
+        await database_1.default.$transaction(async (tx) => {
+            await (0, permanentDeleteHelper_1.purgeLeasePermanently)(tx, id);
         });
+        return targetLease;
     }
 }
 exports.LeaseService = LeaseService;

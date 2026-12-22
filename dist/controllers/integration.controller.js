@@ -4,13 +4,22 @@ exports.integrationController = exports.IntegrationController = void 0;
 const integration_service_1 = require("../services/integration.service");
 const apiResponse_1 = require("../utils/apiResponse");
 const appError_1 = require("../utils/appError");
+const ALLOWED_INTEGRATION_ROLES = ['Property Manager', 'Co-Manager', 'Admin', 'Super Admin'];
+function assertIntegrationManagerAccess(req) {
+    const companyId = req.user?.companyId;
+    if (!companyId) {
+        throw new appError_1.AppError('Unauthorized: Company ID not found.', 401, 'UNAUTHORIZED');
+    }
+    const role = req.user?.roleName || req.user?.role || '';
+    if (!ALLOWED_INTEGRATION_ROLES.includes(role)) {
+        throw new appError_1.AppError('Forbidden: Only Property Managers or Admins can manage integrations.', 403, 'FORBIDDEN');
+    }
+    return companyId;
+}
 class IntegrationController {
     async getAll(req, res, next) {
         try {
-            const companyId = req.user?.companyId;
-            if (!companyId) {
-                throw new appError_1.AppError('Unauthorized: Company ID not found.', 401, 'UNAUTHORIZED');
-            }
+            const companyId = assertIntegrationManagerAccess(req);
             const integrations = await integration_service_1.integrationService.getCompanyIntegrations(companyId);
             return (0, apiResponse_1.sendSuccess)({ res, data: integrations });
         }
@@ -20,10 +29,7 @@ class IntegrationController {
     }
     async update(req, res, next) {
         try {
-            const companyId = req.user?.companyId;
-            if (!companyId) {
-                throw new appError_1.AppError('Unauthorized: Company ID not found.', 401, 'UNAUTHORIZED');
-            }
+            const companyId = assertIntegrationManagerAccess(req);
             const { provider, accountSid, senderId, authToken, status } = req.body;
             if (!provider || !['TWILIO', 'WHATSAPP', 'STRIPE', 'AUTHORIZE_NET', 'RAZORPAY', 'SENDGRID'].includes(provider)) {
                 throw new appError_1.AppError('Bad Request: Invalid integration provider.', 400, 'BAD_REQUEST');
@@ -51,20 +57,19 @@ class IntegrationController {
     }
     async test(req, res, next) {
         try {
-            const companyId = req.user?.companyId;
-            if (!companyId) {
-                throw new appError_1.AppError('Unauthorized: Company ID not found.', 401, 'UNAUTHORIZED');
-            }
+            const companyId = assertIntegrationManagerAccess(req);
             const { provider, accountSid, senderId, authToken } = req.body;
             if (!provider || !['TWILIO', 'WHATSAPP', 'STRIPE', 'AUTHORIZE_NET', 'RAZORPAY', 'SENDGRID'].includes(provider)) {
                 throw new appError_1.AppError('Bad Request: Invalid integration provider.', 400, 'BAD_REQUEST');
             }
-            if (!accountSid || !senderId || !authToken) {
+            const isPayment = ['STRIPE', 'AUTHORIZE_NET', 'RAZORPAY'].includes(provider);
+            const isSendgrid = provider === 'SENDGRID';
+            if (isSendgrid ? !senderId || !authToken : isPayment ? !accountSid || !authToken : !accountSid || !senderId || !authToken) {
                 throw new appError_1.AppError('Bad Request: Missing validation credentials.', 400, 'BAD_REQUEST');
             }
             const testResult = await integration_service_1.integrationService.testCredentials(provider, {
-                accountSid,
-                senderId,
+                accountSid: accountSid || '',
+                senderId: senderId || 'N/A',
                 authToken,
                 companyId,
             });

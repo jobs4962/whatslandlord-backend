@@ -10,6 +10,8 @@ const bcrypt_1 = __importDefault(require("bcrypt"));
 const companyHelper_js_1 = require("../utils/companyHelper.js");
 const appError_js_1 = require("../utils/appError.js");
 const roleHelper_js_1 = require("../utils/roleHelper.js");
+const restoreBinFilter_js_1 = require("../utils/restoreBinFilter.js");
+const permanentDeleteHelper_js_1 = require("../utils/permanentDeleteHelper.js");
 class OwnerController {
     async getAll(req, res, next) {
         try {
@@ -17,12 +19,14 @@ class OwnerController {
             if (!companyId && req.user?.roleName !== 'SuperAdmin' && req.user?.role !== 'SuperAdmin') {
                 return (0, apiResponse_js_1.sendSuccess)({ res, data: [] });
             }
-            const owners = await database_js_1.default.owner.findMany({
+            const softDeleted = await (0, restoreBinFilter_js_1.getSoftDeletedSets)(companyId);
+            const rawOwners = await database_js_1.default.owner.findMany({
                 where: companyId ? { companyId } : {},
                 include: {
                     properties: true,
                 },
             });
+            const owners = rawOwners.filter((o) => !softDeleted.owners.has(o.id));
             return (0, apiResponse_js_1.sendSuccess)({ res, data: owners });
         }
         catch (error) {
@@ -167,96 +171,70 @@ class OwnerController {
         try {
             const id = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
             const companyId = req.user?.companyId;
+            const permanent = req.query.permanent === 'true' || req.body?.permanent === true;
             const ownerExists = await database_js_1.default.owner.findFirst({
                 where: companyId ? { id, companyId } : { id },
             });
             if (!ownerExists) {
                 return res.status(404).json({ success: false, error: 'Owner not found' });
             }
+            if (!permanent) {
+                // Pure Soft-Delete: Keep DB records intact, mark owned properties Deleted and free assigned tenants
+                await database_js_1.default.$transaction(async (tx) => {
+                    const ownedProps = await tx.property.findMany({
+                        where: { ownerId: id },
+                        include: {
+                            units: {
+                                include: {
+                                    tenants: { select: { id: true, status: true } },
+                                },
+                            },
+                        },
+                    });
+                    const propIds = ownedProps.map((p) => p.id);
+                    const unitTenantMap = [];
+                    const unitIds = [];
+                    for (const p of ownedProps) {
+                        for (const u of p.units || []) {
+                            unitIds.push(u.id);
+                            const activeT = (u.tenants || []).find((t) => t.status !== 'Inactive') || u.tenants?.[0] || null;
+                            unitTenantMap.push({
+                                unitId: u.id,
+                                propertyId: p.id,
+                                unitNumber: u.unitNumber,
+                                tenantId: activeT?.id || null,
+                            });
+                        }
+                    }
+                    if (propIds.length > 0) {
+                        await tx.property.updateMany({
+                            where: { id: { in: propIds } },
+                            data: { status: 'Deleted' },
+                        });
+                    }
+                    if (unitIds.length > 0) {
+                        await tx.tenant.updateMany({
+                            where: { unitId: { in: unitIds } },
+                            data: { unitId: null },
+                        });
+                    }
+                    // Enrich restore_bin snapshot with unit-tenant map so restore/conflict check has exact history
+                    const binRows = (await tx.$queryRawUnsafe(`SELECT id, data FROM restore_bin WHERE entityType = 'Owner' AND entityId = ? ORDER BY deletedAt DESC LIMIT 1`, id).catch(() => []));
+                    if (Array.isArray(binRows) && binRows[0]?.id) {
+                        let parsedData = {};
+                        try {
+                            parsedData = JSON.parse(binRows[0].data || '{}');
+                        }
+                        catch { }
+                        parsedData.properties = propIds;
+                        parsedData.ownerUnitTenants = unitTenantMap;
+                        await tx.$executeRawUnsafe(`UPDATE restore_bin SET data = ? WHERE id = ?`, JSON.stringify(parsedData), binRows[0].id).catch(() => { });
+                    }
+                }, { maxWait: 10000, timeout: 30000 });
+                return (0, apiResponse_js_1.sendSuccess)({ res, message: 'Owner soft-deleted successfully' });
+            }
             await database_js_1.default.$transaction(async (tx) => {
-                // 1. Delete associated owner distributions
-                await tx.ownerDistribution.deleteMany({
-                    where: { ownerId: id },
-                });
-                // 2. Delete associated owner documents
-                await tx.ownerDocument.deleteMany({
-                    where: { ownerId: id },
-                });
-                // 3. Find properties owned by this owner
-                const properties = await tx.property.findMany({
-                    where: { ownerId: id },
-                    select: { id: true },
-                });
-                for (const prop of properties) {
-                    const propertyId = prop.id;
-                    // Delete rent payments linked to property
-                    await tx.rentPayment.deleteMany({
-                        where: { propertyId },
-                    });
-                    // Find leases linked to property and clean up MoveIn / MoveOut / Leases
-                    const leases = await tx.lease.findMany({
-                        where: { propertyId },
-                        select: { id: true },
-                    });
-                    const leaseIds = leases.map((l) => l.id);
-                    if (leaseIds.length > 0) {
-                        await tx.moveIn.deleteMany({
-                            where: { leaseId: { in: leaseIds } },
-                        });
-                        await tx.moveOut.deleteMany({
-                            where: { leaseId: { in: leaseIds } },
-                        });
-                        await tx.lease.deleteMany({
-                            where: { propertyId },
-                        });
-                    }
-                    // Delete work orders linked to property
-                    await tx.workOrder.deleteMany({
-                        where: { propertyId },
-                    });
-                    // Delete service requests linked to property
-                    await tx.serviceRequest.deleteMany({
-                        where: { propertyId },
-                    });
-                    // Delete tenant documents linked to property
-                    await tx.tenantDocument.deleteMany({
-                        where: { propertyId },
-                    });
-                    // Delete owner documents linked to property
-                    await tx.ownerDocument.deleteMany({
-                        where: { propertyId },
-                    });
-                    // Delete units and buildings
-                    await tx.unit.deleteMany({
-                        where: { propertyId },
-                    });
-                    await tx.building.deleteMany({
-                        where: { propertyId },
-                    });
-                    // Delete property
-                    await tx.property.delete({
-                        where: { id: propertyId },
-                    });
-                }
-                // 3.5 Delete associated user record safely
-                if (ownerExists.email) {
-                    const normEmail = ownerExists.email.trim().toLowerCase();
-                    const users = await tx.user.findMany({ where: { email: normEmail }, select: { id: true } });
-                    const userIds = users.map(u => u.id);
-                    if (userIds.length > 0) {
-                        await tx.auditLog.updateMany({
-                            where: { userId: { in: userIds } },
-                            data: { userId: null }
-                        });
-                        await tx.user.deleteMany({
-                            where: { email: normEmail },
-                        });
-                    }
-                }
-                // 4. Finally delete the owner record
-                await tx.owner.delete({
-                    where: { id },
-                });
+                await (0, permanentDeleteHelper_js_1.purgeOwnerPermanently)(tx, id, ownerExists);
             }, { maxWait: 10000, timeout: 30000 });
             return (0, apiResponse_js_1.sendSuccess)({ res, message: 'Owner deleted successfully' });
         }

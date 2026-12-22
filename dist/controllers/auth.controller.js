@@ -42,6 +42,19 @@ class AuthController {
             next(error);
         }
     }
+    async getSessionStatus(req, res, next) {
+        try {
+            const userId = req.user?.userId;
+            if (!userId) {
+                throw new appError_1.AppError('Authentication credentials are required.', 401, 'UNAUTHORIZED');
+            }
+            const result = await auth_service_1.authService.getSessionStatus(userId);
+            return (0, apiResponse_1.sendSuccess)({ res, data: result });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
     async changePassword(req, res, next) {
         try {
             const { currentPassword, newPassword } = req.body;
@@ -64,10 +77,11 @@ class AuthController {
         }
     }
     async createHostedPayment(req, res, next) {
+        let attemptId;
         try {
-            const { amount, planName, description, email } = req.body;
-            if (email && typeof email === 'string' && email.trim().length > 0) {
-                const normalizedEmail = email.trim().toLowerCase();
+            const { amount, planName, billingCycle, planType, description, email, companyName, contactName, phone, address } = req.body;
+            const normalizedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+            if (normalizedEmail) {
                 const existingCompany = await database_1.default.company.findFirst({ where: { email: normalizedEmail } });
                 if (existingCompany) {
                     throw new appError_1.AppError('Email address is already registered with a company. Please sign in instead.', 400, 'DUPLICATE_EMAIL');
@@ -80,12 +94,168 @@ class AuthController {
                     }
                 }
             }
-            const result = await authorizeNet_service_1.authorizeNetService.getHostedPaymentToken({
-                amount: Number(amount) || 99,
-                planName: planName || 'Subscription Plan',
-                description: description || `SaaS Subscription Plan: ${planName}`,
+            const pricing = await superadmin_service_1.superAdminService.resolvePlanPricing(planName, amount, false, billingCycle || planType);
+            if (pricing.isFreeTrial || pricing.price <= 0) {
+                throw new appError_1.AppError('Selected plan does not require gateway payment.', 400, 'FREE_TRIAL_NO_PAYMENT');
+            }
+            const initialLog = await superadmin_service_1.superAdminService.recordPaymentAttempt({
+                companyName,
+                contactName,
+                email: normalizedEmail || 'pending-checkout@example.com',
+                phone,
+                address,
+                planName: pricing.planName,
+                planType: pricing.planType,
+                amount: pricing.price,
+                status: 'INITIATED',
             });
-            return (0, apiResponse_1.sendSuccess)({ res, data: result, message: 'Hosted payment token generated successfully.' });
+            attemptId = initialLog.id;
+            const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+            const isMobile = req.body?.platform === 'mobile';
+            const rawHost = req.get('x-forwarded-host') || req.get('host') || '';
+            const rawProto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+            const backendOrigin = rawHost ? `${rawHost.includes('railway.app') ? 'https' : rawProto}://${rawHost}` : '';
+            const apiPrefix = process.env.API_PREFIX || '/api/v1';
+            const useBackendCommunicator = isMobile || (!process.env.FRONTEND_URL && !requestOrigin);
+            const result = await authorizeNet_service_1.authorizeNetService.getHostedPaymentToken({
+                amount: pricing.price,
+                planName: pricing.planName,
+                description: description || `SaaS Subscription Plan: ${pricing.planName}`,
+                returnBaseUrl: process.env.FRONTEND_URL || requestOrigin,
+                ...(useBackendCommunicator && backendOrigin
+                    ? {
+                        communicatorUrl: `${backendOrigin}${apiPrefix}/auth/iframe-communicator`,
+                        returnUrl: `${backendOrigin}${apiPrefix}/auth/hosted-return?action=return`,
+                        cancelUrl: `${backendOrigin}${apiPrefix}/auth/hosted-return?action=cancel`,
+                    }
+                    : {}),
+            });
+            return (0, apiResponse_1.sendSuccess)({
+                res,
+                data: {
+                    ...result,
+                    amount: pricing.price,
+                    planName: pricing.planName,
+                    paymentAttemptId: attemptId,
+                },
+                message: 'Hosted payment token generated successfully.',
+            });
+        }
+        catch (error) {
+            if (attemptId) {
+                await superadmin_service_1.superAdminService.recordPaymentAttempt({
+                    paymentAttemptId: attemptId,
+                    email: (req.body?.email || 'unknown@example.com').toString().trim().toLowerCase(),
+                    planName: req.body?.planName || 'Monthly Plan',
+                    amount: Number(req.body?.amount) || 15,
+                    status: 'FAILED',
+                    failureReason: error?.message || 'Failed to initiate hosted payment session.',
+                }).catch(() => { });
+            }
+            next(error);
+        }
+    }
+    async iframeCommunicator(req, res) {
+        res.removeHeader('X-Frame-Options');
+        res.setHeader('Content-Security-Policy', "default-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors *;");
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        return res.send(`<!DOCTYPE html>
+<html>
+<head>
+  <title>Authorize.Net IFrame Communicator</title>
+  <script type="text/javascript">
+    function callParentFunction(str) {
+      if (!str) return;
+      try {
+        if (window.ReactNativeWebView && window.ReactNativeWebView.postMessage) {
+          window.ReactNativeWebView.postMessage(str);
+        }
+      } catch (err) {}
+      try {
+        if (window.parent && window.parent.parent && window.parent.parent.AuthorizeNetIFrame) {
+          window.parent.parent.AuthorizeNetIFrame.onReceiveCommunication(str);
+          return;
+        }
+      } catch (err) {}
+      try {
+        if (window.parent && window.parent.parent && window.parent.parent.postMessage) {
+          window.parent.parent.postMessage(str, "*");
+          return;
+        }
+      } catch (err) {}
+      try {
+        if (window.parent && window.parent.postMessage) {
+          window.parent.postMessage(str, "*");
+        }
+      } catch (err) {}
+    }
+
+    function receiveMessage(e) {
+      if (e && e.data) {
+        callParentFunction(e.data);
+      }
+    }
+
+    if (window.addEventListener) {
+      window.addEventListener("message", receiveMessage, false);
+      window.addEventListener("hashchange", function () {
+        if (window.location.hash && window.location.hash.length > 1) {
+          callParentFunction(window.location.hash.substring(1));
+        }
+      }, false);
+    }
+
+    if (window.location.hash && window.location.hash.length > 1) {
+      callParentFunction(window.location.hash.substring(1));
+    }
+  </script>
+</head>
+<body></body>
+</html>`);
+    }
+    async hostedReturn(req, res) {
+        res.removeHeader('X-Frame-Options');
+        res.setHeader('Content-Security-Policy', "default-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors *;");
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        const action = req.query?.action === 'cancel' ? 'cancel' : 'return';
+        return res.send(`<!DOCTYPE html>
+<html>
+<head><meta name="viewport" content="width=device-width, initial-scale=1.0" /></head>
+<body style="font-family: -apple-system, sans-serif; display:flex; align-items:center; justify-content:center; height:100vh; margin:0; color:#334155;">
+  <p>${action === 'cancel' ? 'Returning to registration form...' : 'Payment response received...'}</p>
+  <script>
+    if (${JSON.stringify(action)} === 'cancel') {
+      try {
+        if (window.ReactNativeWebView) window.ReactNativeWebView.postMessage('action=cancel');
+        if (window.parent && window.parent.AuthorizeNetIFrame) window.parent.AuthorizeNetIFrame.onReceiveCommunication('action=cancel');
+        if (window.parent && window.parent.postMessage) window.parent.postMessage('action=cancel', '*');
+      } catch (e) {}
+    }
+  </script>
+</body>
+</html>`);
+    }
+    async logPaymentAttempt(req, res, next) {
+        try {
+            const { paymentAttemptId, status, failureReason, transactionId, authCode, email, companyName, contactName, phone, address, planName, billingCycle, planType, } = req.body;
+            const allowedStatus = status === 'CANCELLED' ? 'CANCELLED' : 'FAILED';
+            const pricing = await superadmin_service_1.superAdminService.resolvePlanPricing(planName, undefined, false, billingCycle || planType);
+            const saved = await superadmin_service_1.superAdminService.recordPaymentAttempt({
+                paymentAttemptId,
+                companyName,
+                contactName,
+                email: (email || 'unknown@example.com').toString().trim().toLowerCase(),
+                phone,
+                address,
+                planName: pricing.planName,
+                planType: pricing.planType,
+                amount: pricing.price,
+                status: allowedStatus,
+                transactionId: transactionId || null,
+                authCode: authCode || null,
+                failureReason: failureReason || (allowedStatus === 'CANCELLED' ? 'User cancelled payment checkout.' : 'Payment failed at gateway.'),
+            });
+            return (0, apiResponse_1.sendSuccess)({ res, data: saved, message: 'Payment attempt logged.' });
         }
         catch (error) {
             next(error);

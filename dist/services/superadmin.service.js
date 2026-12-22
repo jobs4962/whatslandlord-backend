@@ -10,25 +10,129 @@ const database_1 = __importDefault(require("../config/database"));
 const companyHelper_1 = require("../utils/companyHelper");
 const authorizeNet_service_1 = require("./authorizeNet.service");
 const appError_1 = require("../utils/appError");
+const restoreBinFilter_1 = require("../utils/restoreBinFilter");
+const companyLimits_1 = require("../utils/companyLimits");
+const tier4Billing_service_1 = require("./tier4Billing.service");
 class SuperAdminService {
+    /**
+     * Computes active, non-soft-deleted resource counts per company
+     * matching Dashboard KPI rules so Company Details & lists never count Inactive/Restore Bin records.
+     */
+    async getActiveCountsByCompany(companyId) {
+        const companyWhere = companyId ? { companyId } : {};
+        const [companyUsers, properties, tenants, owners, softDeleted] = await Promise.all([
+            database_1.default.companyUser.findMany({
+                where: companyWhere,
+                select: { id: true, companyId: true, status: true },
+            }),
+            database_1.default.property.findMany({
+                where: companyWhere,
+                select: { id: true, companyId: true, status: true },
+            }),
+            database_1.default.tenant.findMany({
+                where: { ...companyWhere, status: 'Active' },
+                select: { id: true, companyId: true, status: true },
+            }),
+            database_1.default.owner.findMany({
+                where: companyWhere,
+                select: { id: true, companyId: true },
+            }),
+            (0, restoreBinFilter_1.getSoftDeletedSets)(companyId),
+        ]);
+        const countsMap = new Map();
+        const ensure = (cid) => {
+            const key = String(cid || '');
+            if (!countsMap.has(key)) {
+                countsMap.set(key, { users: 0, properties: 0, tenants: 0, owners: 0 });
+            }
+            return countsMap.get(key);
+        };
+        for (const u of companyUsers) {
+            if (u.status === 'Active')
+                ensure(u.companyId).users += 1;
+        }
+        for (const p of properties) {
+            const st = String(p.status || '');
+            if (st !== 'Inactive' && st !== 'Deleted' && !softDeleted.properties.has(p.id)) {
+                ensure(p.companyId).properties += 1;
+            }
+        }
+        for (const t of tenants) {
+            if (t.status === 'Active' && !softDeleted.tenants.has(t.id)) {
+                ensure(t.companyId).tenants += 1;
+            }
+        }
+        for (const o of owners) {
+            if (!softDeleted.owners.has(o.id)) {
+                ensure(o.companyId).owners += 1;
+            }
+        }
+        return countsMap;
+    }
     // Companies Directory
     async getCompanies() {
-        return database_1.default.company.findMany({
-            include: {
-                users: true,
-                invoices: true,
-            },
-            orderBy: { createdAt: 'desc' },
+        const [companies, countsMap] = await Promise.all([
+            database_1.default.company.findMany({
+                include: {
+                    users: true,
+                    invoices: true,
+                    _count: {
+                        select: {
+                            properties: true,
+                            tenants: true,
+                            owners: true,
+                            users: true,
+                            portalUsers: true,
+                            invoices: true,
+                        },
+                    },
+                },
+                orderBy: { createdAt: 'desc' },
+            }),
+            this.getActiveCountsByCompany(),
+        ]);
+        return companies.map((company) => {
+            const active = countsMap.get(company.id) || { users: 0, properties: 0, tenants: 0, owners: 0 };
+            return {
+                ...company,
+                _count: {
+                    ...company._count,
+                    ...active,
+                },
+            };
         });
     }
     async getCompanyById(id) {
-        return database_1.default.company.findUnique({
-            where: { id },
-            include: {
-                users: true,
-                invoices: true,
+        const [company, countsMap] = await Promise.all([
+            database_1.default.company.findUnique({
+                where: { id },
+                include: {
+                    users: true,
+                    invoices: true,
+                    _count: {
+                        select: {
+                            properties: true,
+                            tenants: true,
+                            owners: true,
+                            users: true,
+                            portalUsers: true,
+                            invoices: true,
+                        },
+                    },
+                },
+            }),
+            this.getActiveCountsByCompany(id),
+        ]);
+        if (!company)
+            return null;
+        const active = countsMap.get(company.id) || { users: 0, properties: 0, tenants: 0, owners: 0 };
+        return {
+            ...company,
+            _count: {
+                ...company._count,
+                ...active,
             },
-        });
+        };
     }
     async createCompany(data) {
         // 0. Validate required input parameters
@@ -96,26 +200,12 @@ class SuperAdminService {
             code = `${baseCode.substring(0, 3)}${counter}`;
             counter++;
         }
-        const planName = data.planName || 'Starter Plan';
-        let planPrice = Number(data.price) !== undefined && !isNaN(Number(data.price)) ? Number(data.price) : 99;
-        if (planName.toLowerCase().includes('enterprise')) {
-            planPrice = 499;
-        }
-        else if (planName.toLowerCase().includes('pro')) {
-            planPrice = 199;
-        }
-        else if (planName.toLowerCase().includes('trial') || planName.toLowerCase().includes('free')) {
-            planPrice = 0;
-        }
-        const isFreeTrial = planPrice === 0 || planName.toLowerCase().includes('trial') || planName.toLowerCase().includes('free');
-        const trialEndsAt = isFreeTrial ? new Date(Date.now() + 14 * 24 * 60 * 60 * 1000) : null;
-        // Fetch corresponding plan details from DB to assign proper limits
-        const dbPlans = await database_1.default.saaSPlan.findMany();
-        const matchingPlan = dbPlans.find(p => p.name.toLowerCase().includes(planName.toLowerCase().replace(' plan', '')) || planName.toLowerCase().includes(p.name.toLowerCase()));
-        const maxProperties = matchingPlan ? matchingPlan.maxProperties : (isFreeTrial ? 10 : 50);
-        const maxUnits = matchingPlan ? matchingPlan.maxUnits : (isFreeTrial ? 20 : 500);
+        const pricing = await this.resolvePlanPricing(data.planName, data.price, data.isSuperadmin, data.billingCycle || data.planType);
+        const { planName, planType, isFreeTrial, trialEndsAt, planEndsAt, maxProperties, maxUnits } = pricing;
+        let planPrice = pricing.price;
         // 1. Process & Verify Subscription Payment via Authorize.Net Gateway
-        let gatewayTxId = data.transactionId || '';
+        let gatewayTxId = (data.transactionId || '').trim();
+        let verifiedAuthCode = data.authCode || null;
         if (!gatewayTxId) {
             if (data.isSuperadmin || isFreeTrial) {
                 const now = new Date();
@@ -125,28 +215,44 @@ class SuperAdminService {
                 gatewayTxId = isFreeTrial ? `TRIAL-${year}${month}-${randomPart}` : `REF-${year}${month}-${randomPart}`;
             }
             else {
-                throw new Error('Payment Transaction ID is required for registration.');
+                await this.recordPaymentAttempt({
+                    paymentAttemptId: data.paymentAttemptId,
+                    companyName: data.name,
+                    contactName: data.contactName,
+                    email: normalizedEmail,
+                    phone: data.phone,
+                    address: data.address,
+                    planName,
+                    planType,
+                    amount: planPrice,
+                    status: 'FAILED',
+                    failureReason: 'Payment Transaction ID is required for registration.',
+                }).catch(() => { });
+                throw new appError_1.AppError('Payment Transaction ID is required for paid plan registration.', 400, 'PAYMENT_REQUIRED');
             }
         }
         if (!data.isSuperadmin && !isFreeTrial) {
-            const verifyResult = await authorizeNet_service_1.authorizeNetService.verifyTransaction(gatewayTxId);
+            const verifyResult = await authorizeNet_service_1.authorizeNetService.verifyTransaction(gatewayTxId, planPrice);
             if (!verifyResult.success) {
-                try {
-                    await this.createInvoice({
-                        companyName: data.name,
-                        amount: planPrice,
-                        status: 'Failed',
-                        dueDate: new Date(),
-                        paidDate: null,
-                        transactionId: gatewayTxId || `FAILED-${Date.now()}`,
-                    });
-                }
-                catch (e) {
-                    console.error('Failed invoice log error:', e);
-                }
-                throw new Error(`Payment verification failed: ${verifyResult.message}`);
+                await this.recordPaymentAttempt({
+                    paymentAttemptId: data.paymentAttemptId,
+                    companyId: null,
+                    companyName: data.name,
+                    contactName: data.contactName,
+                    email: normalizedEmail,
+                    phone: data.phone,
+                    address: data.address,
+                    planName,
+                    planType,
+                    amount: planPrice,
+                    status: 'FAILED',
+                    transactionId: gatewayTxId,
+                    failureReason: verifyResult.message,
+                }).catch(() => { });
+                throw new appError_1.AppError(`Payment verification failed: ${verifyResult.message}`, 400, 'PAYMENT_FAILED');
             }
             planPrice = verifyResult.amount || planPrice;
+            verifiedAuthCode = verifyResult.authCode || verifiedAuthCode;
         }
         // 2. Create Company with Active status and plan limits
         let company = await database_1.default.company.findFirst({ where: { email: data.email } });
@@ -157,9 +263,14 @@ class SuperAdminService {
                     code,
                     contactName: data.contactName,
                     email: data.email,
-                    phone: data.phone,
+                    phone: data.phone || '',
+                    address: data.address?.trim() || null,
                     planName: planName,
+                    planType: planType,
                     trialEndsAt: trialEndsAt,
+                    planEndsAt: planEndsAt,
+                    graceEndsAt: !isFreeTrial && planEndsAt ? new Date(planEndsAt.getTime() + 7 * 24 * 60 * 60 * 1000) : null,
+                    overageAnchorDate: null,
                     maxProperties: maxProperties,
                     maxUnits: maxUnits,
                     storageUsed: '1.2 GB',
@@ -172,18 +283,25 @@ class SuperAdminService {
                 where: { id: company.id },
                 data: {
                     status: 'Active',
+                    phone: data.phone?.trim() || company.phone,
+                    address: data.address?.trim() || company.address,
                     planName: planName,
+                    planType: planType,
                     trialEndsAt: trialEndsAt,
+                    planEndsAt: planEndsAt,
+                    graceEndsAt: !isFreeTrial && planEndsAt ? new Date(planEndsAt.getTime() + 7 * 24 * 60 * 60 * 1000) : null,
+                    overageAnchorDate: null,
                     maxProperties: maxProperties,
                     maxUnits: maxUnits,
                 },
             });
         }
-        // 3. Log Superadmin Invoice / Revenue Record
+        // 3. Log Superadmin Invoice / Revenue & Payment History Record
         try {
             await this.createInvoice({
                 companyId: company.id,
                 companyName: company.name,
+                planType,
                 amount: planPrice,
                 status: 'Paid',
                 dueDate: new Date(),
@@ -194,6 +312,24 @@ class SuperAdminService {
         catch (invErr) {
             console.warn('Could not log superadmin subscription invoice:', invErr);
         }
+        await this.recordPaymentAttempt({
+            paymentAttemptId: data.paymentAttemptId,
+            companyId: company.id,
+            companyName: company.name,
+            contactName: data.contactName,
+            email: normalizedEmail,
+            phone: data.phone,
+            address: data.address,
+            planName,
+            planType,
+            amount: planPrice,
+            status: 'PAID',
+            transactionId: gatewayTxId,
+            authCode: verifiedAuthCode,
+            paymentMethod: isFreeTrial ? 'Free Trial' : (data.isSuperadmin ? 'Admin Provisioned' : 'Authorize.Net'),
+        }).catch((logErr) => {
+            console.warn('Could not log SaaS payment history:', logErr);
+        });
         // Create or update the matching login User for the company
         const passwordHash = await bcrypt_1.default.hash(data.password || 'admin123', 12);
         const propertyManagerRole = await (0, roleHelper_1.ensureRole)('Property Manager');
@@ -221,6 +357,7 @@ class SuperAdminService {
                 data: {
                     firstName,
                     lastName,
+                    phone: data.phone?.trim() || existingUser.phone,
                     passwordHash,
                     companyId: company.id,
                     roleId: propertyManagerRole.id,
@@ -235,7 +372,7 @@ class SuperAdminService {
                     passwordHash,
                     firstName,
                     lastName,
-                    phone: data.phone,
+                    phone: data.phone?.trim() || null,
                     roleId: propertyManagerRole.id,
                     companyId: company.id,
                     status: 'Active',
@@ -269,9 +406,48 @@ class SuperAdminService {
         return company;
     }
     async updateCompany(id, data) {
+        // Explicitly block email/password edits here so Company email never drifts from login User email
+        const updatePayload = {};
+        if (typeof data.name === 'string')
+            updatePayload.name = data.name.trim();
+        if (typeof data.code === 'string')
+            updatePayload.code = data.code.trim().toUpperCase();
+        if (typeof data.contactName === 'string')
+            updatePayload.contactName = data.contactName.trim();
+        if (typeof data.phone === 'string')
+            updatePayload.phone = data.phone.trim();
+        if (typeof data.address === 'string')
+            updatePayload.address = data.address.trim() || null;
+        if (typeof data.planName === 'string') {
+            const trimmedPlan = data.planName.trim();
+            updatePayload.planName = trimmedPlan;
+            if (!data.planType) {
+                const lower = trimmedPlan.toLowerCase();
+                updatePayload.planType =
+                    lower.includes('trial') || lower.includes('free')
+                        ? 'FREE_TRIAL'
+                        : lower.includes('year') || lower.includes('annual')
+                            ? 'YEARLY'
+                            : 'MONTHLY';
+            }
+        }
+        if (typeof data.planType === 'string')
+            updatePayload.planType = data.planType;
+        if (typeof data.status === 'string')
+            updatePayload.status = data.status;
+        if (typeof data.maxProperties === 'number')
+            updatePayload.maxProperties = data.maxProperties;
+        if (typeof data.maxUnits === 'number')
+            updatePayload.maxUnits = data.maxUnits;
+        if (data.trialEndsAt !== undefined)
+            updatePayload.trialEndsAt = data.trialEndsAt;
+        if (data.planEndsAt !== undefined)
+            updatePayload.planEndsAt = data.planEndsAt;
+        if (data.graceEndsAt !== undefined)
+            updatePayload.graceEndsAt = data.graceEndsAt;
         const updated = await database_1.default.company.update({
             where: { id },
-            data,
+            data: updatePayload,
         });
         if (data.status) {
             const companyStatus = data.status; // "Active" or "Suspended"
@@ -316,6 +492,7 @@ class SuperAdminService {
             // a. Webhooks & Integrations logs
             await tx.companyIntegration.deleteMany({ where: { companyId: id } });
             await tx.saaSInvoice.deleteMany({ where: { companyId: id } });
+            await tx.saaSPaymentLog.updateMany({ where: { companyId: id }, data: { companyId: null } });
             // b. Invoices & Payments
             await tx.rentPayment.deleteMany({ where: { companyId: id } });
             await tx.invoice.deleteMany({ where: { companyId: id } });
@@ -355,25 +532,46 @@ class SuperAdminService {
             // k. Users, Staff, Vendors
             await tx.staffProfile.deleteMany({ where: { companyId: id } });
             await tx.vendor.deleteMany({ where: { companyId: id } });
-            await tx.companyUser.deleteMany({ where: { companyId: id } });
+            await tx.companyUser.deleteMany({
+                where: { companyId: id, role: { not: 'Super Admin' } },
+            });
             if (companyEmail) {
-                await tx.companyUser.deleteMany({ where: { email: companyEmail } });
+                await tx.companyUser.deleteMany({
+                    where: { email: companyEmail, role: { not: 'Super Admin' } },
+                });
             }
-            // Nullify userId reference on audit logs before deleting users
-            const companyUsers = await tx.user.findMany({ where: { companyId: id }, select: { id: true } });
+            // Never delete Super Admin accounts even if accidentally linked to a company; detach instead
+            await tx.user.updateMany({
+                where: { companyId: id, role: { name: 'Super Admin' } },
+                data: { companyId: null },
+            });
+            // Nullify userId reference on audit logs before deleting non-Super-Admin users
+            const companyUsers = await tx.user.findMany({
+                where: { companyId: id, role: { name: { not: 'Super Admin' } } },
+                select: { id: true },
+            });
             let userIds = companyUsers.map(u => u.id);
             if (companyEmail) {
-                const usersByEmail = await tx.user.findMany({ where: { email: companyEmail }, select: { id: true } });
+                const usersByEmail = await tx.user.findMany({
+                    where: { email: companyEmail, role: { name: { not: 'Super Admin' } } },
+                    select: { id: true },
+                });
                 const emailUserIds = usersByEmail.map(u => u.id);
                 userIds = Array.from(new Set([...userIds, ...emailUserIds]));
             }
-            await tx.auditLog.updateMany({
-                where: { userId: { in: userIds } },
-                data: { userId: null }
+            if (userIds.length > 0) {
+                await tx.auditLog.updateMany({
+                    where: { userId: { in: userIds } },
+                    data: { userId: null }
+                });
+            }
+            await tx.user.deleteMany({
+                where: { companyId: id, role: { name: { not: 'Super Admin' } } },
             });
-            await tx.user.deleteMany({ where: { companyId: id } });
             if (companyEmail) {
-                await tx.user.deleteMany({ where: { email: companyEmail } });
+                await tx.user.deleteMany({
+                    where: { email: companyEmail, role: { name: { not: 'Super Admin' } } },
+                });
             }
             // l. Finally, delete the company record itself
             return tx.company.delete({
@@ -821,36 +1019,62 @@ class SuperAdminService {
     async getPlans() {
         const planDefaults = [
             {
-                name: '14-Day Free Trial',
+                name: 'Free Trial',
                 price: 0,
+                yearlyPrice: 0,
+                overagePricePerUnit: 0,
                 billingCycle: '14 Days Free',
-                maxProperties: 999999,
-                maxUnits: 999999,
-                features: 'PROPERTY MANAGEMENT, TENANT MANAGEMENT, RENT & PAYMENTS, MAINTENANCE MANAGEMENT, VENDOR MANAGEMENT, COMMUNICATION, PAYMENTS MADE EASY',
+                maxProperties: 10,
+                maxUnits: 10,
+                features: 'Up to 10 Properties, Up to 10 Units, Access to All Features, No Credit Card Needed, Property & Back Office Management, Tenant & Lease Management, Rent & Payment Tracking, Maintenance Management, Tenant Screening, Vendor Management, Reports & Financial Insights, Communication Tools, Inspection Management, File Storage',
             },
             {
-                name: 'Monthly Plan',
+                name: 'Tier 1',
                 price: 15,
-                billingCycle: 'Monthly',
-                maxProperties: 999999,
-                maxUnits: 999999,
-                features: 'PROPERTY MANAGEMENT, TENANT MANAGEMENT, RENT & PAYMENTS, MAINTENANCE MANAGEMENT, VENDOR MANAGEMENT, COMMUNICATION, PAYMENTS MADE EASY',
+                yearlyPrice: 120,
+                overagePricePerUnit: 0,
+                billingCycle: 'Monthly / Annual',
+                maxProperties: 10,
+                maxUnits: 10,
+                features: 'Up to 10 Properties, Up to 10 Units, Property & Back Office Management, Tenant & Lease Management, Rent & Payment Tracking, Maintenance Management, Tenant Screening, Vendor Management, Phone SMS Email & WhatsApp Communication, Reports & Financial Insights, Inspection Management, File Storage',
             },
             {
-                name: 'Yearly Plan',
-                price: 120,
-                billingCycle: 'Annual',
-                maxProperties: 999999,
-                maxUnits: 999999,
-                features: 'PROPERTY MANAGEMENT, TENANT MANAGEMENT, RENT & PAYMENTS, MAINTENANCE MANAGEMENT, VENDOR MANAGEMENT, COMMUNICATION, PAYMENTS MADE EASY',
+                name: 'Tier 2',
+                price: 25,
+                yearlyPrice: 180,
+                overagePricePerUnit: 0,
+                billingCycle: 'Monthly / Annual',
+                maxProperties: 50,
+                maxUnits: 50,
+                features: 'Up to 50 Properties, Up to 50 Units, Everything in Tier 1, Advanced Property & Back Office Management, Complete Tenant & Lease Management, Rent Roll Reports & Tenant Ledger, Outstanding Dues & Late-Fee Tracking, Court-Ready Reports, Advanced Financial Insights, Maintenance & Work Order Management, Vendor Scheduling & Payment Tracking',
+            },
+            {
+                name: 'Tier 3',
+                price: 50,
+                yearlyPrice: 360,
+                overagePricePerUnit: 0,
+                billingCycle: 'Monthly / Annual',
+                maxProperties: 100,
+                maxUnits: 100,
+                features: 'Up to 100 Properties, Up to 100 Units, Everything in Tier 1 & Tier 2, Complete Property & Portfolio Management, Advanced Financial Reporting & Insights, Complete Rent & Payment Management, Detailed Tenant Ledger & Payment Tracking, Court-Ready Financial Reports, Work Order Scheduling & Cost Tracking, Tenant Screening & Inspection Management, Complete Communication & Lease Document Management',
+            },
+            {
+                name: 'Tier 4',
+                price: 100,
+                yearlyPrice: 900,
+                overagePricePerUnit: 0,
+                billingCycle: 'Monthly / Annual',
+                maxProperties: 200,
+                maxUnits: 200,
+                features: 'Up to 200 Properties, Up to 200 Units, Monthly $100 or Yearly $75/mo ($900/yr), Any portfolio above 200 email sales@whatslandlord.com, Everything in Tier 1-3, Priority Enterprise Portfolio Scale',
             },
         ];
         try {
-            // Purge any old legacy plan names like Starter, Professional, Enterprise
+            // Remove legacy placeholder names once so new 5-tier structure stays clean while preserving custom SuperAdmin plans
             await database_1.default.saaSPlan.deleteMany({
                 where: {
                     name: {
-                        notIn: ['14-Day Free Trial', 'Monthly Plan', 'Yearly Plan'],
+                        in: ['14-Day Free Trial', 'Monthly Plan', 'Yearly Plan'],
                     },
                 },
             }).catch(() => { });
@@ -859,15 +1083,42 @@ class SuperAdminService {
                 if (!existing) {
                     await database_1.default.saaSPlan.create({ data: def }).catch(() => { });
                 }
-                else if (existing.price !== def.price || existing.features !== def.features || existing.billingCycle !== def.billingCycle) {
+                else if (def.name === 'Tier 4') {
+                    const needsTier4Sync = Number(existing.price) === 75 ||
+                        Number(existing.yearlyPrice) === 600 ||
+                        existing.maxProperties >= 999999 ||
+                        existing.maxUnits === 100 ||
+                        Number(existing.overagePricePerUnit || 0) > 0;
+                    if (needsTier4Sync) {
+                        await database_1.default.saaSPlan.update({
+                            where: { name: def.name },
+                            data: {
+                                price: def.price,
+                                yearlyPrice: def.yearlyPrice,
+                                overagePricePerUnit: 0,
+                                maxProperties: def.maxProperties,
+                                maxUnits: def.maxUnits,
+                                features: def.features,
+                            },
+                        }).catch(() => { });
+                        await database_1.default.company.updateMany({
+                            where: {
+                                planName: { contains: 'Tier 4' },
+                                OR: [{ maxProperties: { gte: 999999 } }, { maxUnits: 100 }],
+                            },
+                            data: {
+                                maxProperties: def.maxProperties,
+                                maxUnits: def.maxUnits,
+                            },
+                        }).catch(() => { });
+                    }
+                }
+                else if (existing.yearlyPrice === null || existing.overagePricePerUnit === null) {
                     await database_1.default.saaSPlan.update({
                         where: { name: def.name },
                         data: {
-                            price: def.price,
-                            billingCycle: def.billingCycle,
-                            maxProperties: 999999,
-                            maxUnits: 999999,
-                            features: def.features,
+                            yearlyPrice: existing.yearlyPrice ?? def.yearlyPrice,
+                            overagePricePerUnit: existing.overagePricePerUnit ?? def.overagePricePerUnit,
                         },
                     }).catch(() => { });
                 }
@@ -883,11 +1134,17 @@ class SuperAdminService {
         return database_1.default.saaSPlan.create({
             data: {
                 name: data.name,
-                price: parseFloat(data.price),
-                billingCycle: data.billingCycle || 'Monthly',
-                maxProperties: data.maxProperties || 999999,
-                maxUnits: data.maxUnits || 999999,
-                features: data.features || 'Unlimited Users, Advanced Analytics, Automated Workflows',
+                price: parseFloat(data.price) || 0,
+                yearlyPrice: data.yearlyPrice !== undefined && data.yearlyPrice !== null && String(data.yearlyPrice) !== ''
+                    ? parseFloat(data.yearlyPrice)
+                    : Math.round((parseFloat(data.price) || 0) * 12 * 100) / 100,
+                overagePricePerUnit: data.overagePricePerUnit !== undefined && data.overagePricePerUnit !== null && String(data.overagePricePerUnit) !== ''
+                    ? parseFloat(data.overagePricePerUnit)
+                    : 0,
+                billingCycle: data.billingCycle || 'Monthly / Annual',
+                maxProperties: data.maxProperties !== undefined ? parseInt(data.maxProperties, 10) : 999999,
+                maxUnits: data.maxUnits !== undefined ? parseInt(data.maxUnits, 10) : 999999,
+                features: data.features || 'Property & Back Office Management, Tenant & Lease Management',
             },
         });
     }
@@ -897,9 +1154,15 @@ class SuperAdminService {
             data: {
                 name: data.name,
                 price: data.price !== undefined ? parseFloat(data.price) : undefined,
+                yearlyPrice: data.yearlyPrice !== undefined && data.yearlyPrice !== ''
+                    ? parseFloat(data.yearlyPrice)
+                    : undefined,
+                overagePricePerUnit: data.overagePricePerUnit !== undefined && data.overagePricePerUnit !== ''
+                    ? parseFloat(data.overagePricePerUnit)
+                    : undefined,
                 billingCycle: data.billingCycle,
-                maxProperties: data.maxProperties !== undefined ? parseInt(data.maxProperties) : undefined,
-                maxUnits: data.maxUnits !== undefined ? parseInt(data.maxUnits) : undefined,
+                maxProperties: data.maxProperties !== undefined ? parseInt(data.maxProperties, 10) : undefined,
+                maxUnits: data.maxUnits !== undefined ? parseInt(data.maxUnits, 10) : undefined,
                 features: data.features,
             },
         });
@@ -948,52 +1211,151 @@ class SuperAdminService {
         if (!company) {
             throw new appError_1.AppError('Company not found.', 404, 'NOT_FOUND');
         }
-        const isYearly = data.planType === 'YEARLY';
-        const amount = isYearly ? 120 : 15;
-        const planName = isYearly ? 'Yearly Plan ($10/mo = $120/yr)' : 'Monthly Plan ($15/mo)';
-        let gatewayTxId = data.transactionId || '';
-        // Execute Authorize.Net payment authorization if card details are passed
+        const requestedPlanName = data.planName ||
+            (company.planName && !company.planName.toLowerCase().includes('trial') && !company.planName.toLowerCase().includes('free')
+                ? company.planName
+                : 'Tier 1');
+        const pricing = await this.resolvePlanPricing(requestedPlanName, undefined, false, data.planType);
+        const isYearly = pricing.planType === 'YEARLY';
+        let amount = pricing.price;
+        const planName = pricing.planName;
+        const activeProperties = await (0, companyLimits_1.countCompanyActiveProperties)(company.id);
+        const { extraProperties, monthlyOverageAmount } = (0, companyLimits_1.calculateExtraPropertyCharge)(activeProperties, pricing.maxProperties);
+        if (!isYearly && monthlyOverageAmount > 0) {
+            amount = (0, companyLimits_1.roundCents)(amount + monthlyOverageAmount);
+        }
+        let gatewayTxId = (data.transactionId || '').trim();
+        let authCode = null;
+        // Execute real Authorize.Net payment authorization or verify provided transaction ID
         if (data.cardNumber) {
             if (data.cardNumber.replace(/\s+/g, '').length < 13) {
+                const failMsg = 'Invalid credit card number provided.';
                 await this.createInvoice({
                     companyId: company.id,
                     companyName: company.name,
+                    planType: data.planType,
                     amount,
                     status: 'Failed',
                     dueDate: new Date(),
                     paidDate: null,
                     transactionId: `FAILED-${Date.now()}`,
                 });
-                throw new appError_1.AppError('Invalid credit card number provided.', 400, 'PAYMENT_FAILED');
+                await this.recordPaymentAttempt({
+                    companyId: company.id,
+                    companyName: company.name,
+                    contactName: company.contactName,
+                    email: company.email,
+                    phone: company.phone,
+                    address: company.address,
+                    planName,
+                    planType: data.planType,
+                    amount,
+                    status: 'FAILED',
+                    failureReason: failMsg,
+                }).catch(() => { });
+                throw new appError_1.AppError(failMsg, 400, 'PAYMENT_FAILED');
             }
-            const authNetResult = await authorizeNet_service_1.authorizeNetService.chargePayment({
-                amount,
-                cardNumber: data.cardNumber,
-                expirationDate: data.cardExpiry,
-                cvv: data.cardCvv,
-                description: `SaaS Subscription: ${planName} for ${company.name}`,
-            }).catch((e) => {
-                console.error('Authorize.Net payment error:', e);
-                return null;
-            });
-            if (authNetResult && !authNetResult.success) {
+            let authNetResult;
+            try {
+                authNetResult = await authorizeNet_service_1.authorizeNetService.chargePayment({
+                    amount,
+                    cardNumber: data.cardNumber,
+                    expirationDate: data.cardExpiry,
+                    cvv: data.cardCvv,
+                    description: `SaaS Subscription: ${planName} for ${company.name}`,
+                });
+            }
+            catch (e) {
+                const errMsg = e?.message || 'Unable to process payment via Authorize.Net.';
                 await this.createInvoice({
                     companyId: company.id,
                     companyName: company.name,
+                    planType: data.planType,
                     amount,
                     status: 'Failed',
                     dueDate: new Date(),
                     paidDate: null,
-                    transactionId: authNetResult.transactionId || `FAILED-${Date.now()}`,
+                    transactionId: `FAILED-${Date.now()}`,
                 });
-                throw new appError_1.AppError(`Payment failed via Authorize.Net: ${authNetResult.message}`, 400, 'PAYMENT_FAILED');
+                await this.recordPaymentAttempt({
+                    companyId: company.id,
+                    companyName: company.name,
+                    contactName: company.contactName,
+                    email: company.email,
+                    phone: company.phone,
+                    address: company.address,
+                    planName,
+                    planType: data.planType,
+                    amount,
+                    status: 'FAILED',
+                    failureReason: errMsg,
+                }).catch(() => { });
+                throw new appError_1.AppError(`Payment failed via Authorize.Net: ${errMsg}`, 400, 'PAYMENT_FAILED');
             }
-            if (authNetResult && authNetResult.transactionId) {
-                gatewayTxId = authNetResult.transactionId;
+            if (!authNetResult || !authNetResult.success || !authNetResult.transactionId) {
+                const errMsg = authNetResult?.message || 'Transaction declined by Authorize.Net.';
+                await this.createInvoice({
+                    companyId: company.id,
+                    companyName: company.name,
+                    planType: data.planType,
+                    amount,
+                    status: 'Failed',
+                    dueDate: new Date(),
+                    paidDate: null,
+                    transactionId: authNetResult?.transactionId || `FAILED-${Date.now()}`,
+                });
+                await this.recordPaymentAttempt({
+                    companyId: company.id,
+                    companyName: company.name,
+                    contactName: company.contactName,
+                    email: company.email,
+                    phone: company.phone,
+                    address: company.address,
+                    planName,
+                    planType: data.planType,
+                    amount,
+                    status: 'FAILED',
+                    transactionId: authNetResult?.transactionId || null,
+                    failureReason: errMsg,
+                }).catch(() => { });
+                throw new appError_1.AppError(`Payment failed via Authorize.Net: ${errMsg}`, 400, 'PAYMENT_FAILED');
             }
+            gatewayTxId = authNetResult.transactionId;
+            authCode = authNetResult.authorizationCode || null;
         }
-        if (!gatewayTxId) {
-            gatewayTxId = `AUTHNET-TX-${Date.now()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+        else if (gatewayTxId) {
+            const verifyResult = await authorizeNet_service_1.authorizeNetService.verifyTransaction(gatewayTxId, amount);
+            if (!verifyResult.success) {
+                await this.createInvoice({
+                    companyId: company.id,
+                    companyName: company.name,
+                    planType: data.planType,
+                    amount,
+                    status: 'Failed',
+                    dueDate: new Date(),
+                    paidDate: null,
+                    transactionId: gatewayTxId,
+                });
+                await this.recordPaymentAttempt({
+                    companyId: company.id,
+                    companyName: company.name,
+                    contactName: company.contactName,
+                    email: company.email,
+                    phone: company.phone,
+                    address: company.address,
+                    planName,
+                    planType: data.planType,
+                    amount,
+                    status: 'FAILED',
+                    transactionId: gatewayTxId,
+                    failureReason: verifyResult.message,
+                }).catch(() => { });
+                throw new appError_1.AppError(`Payment verification failed: ${verifyResult.message}`, 400, 'PAYMENT_FAILED');
+            }
+            authCode = verifyResult.authCode || null;
+        }
+        else {
+            throw new appError_1.AppError('Payment card details or verified Transaction ID is required.', 400, 'PAYMENT_REQUIRED');
         }
         const now = new Date();
         const durationDays = isYearly ? 365 : 30;
@@ -1004,30 +1366,429 @@ class SuperAdminService {
             where: { id: company.id },
             data: {
                 planName,
-                planType: data.planType,
+                planType: pricing.planType,
+                trialEndsAt: null,
                 planEndsAt,
                 graceEndsAt,
+                overageAnchorDate: extraProperties > 0 ? new Date() : null,
                 status: 'Active',
-                maxProperties: 999999,
-                maxUnits: 999999,
+                maxProperties: pricing.maxProperties,
+                maxUnits: pricing.maxUnits,
             },
         });
         // Create Paid Invoice log
         const invoice = await this.createInvoice({
             companyId: company.id,
             companyName: company.name,
+            planType: data.planType,
             amount,
             status: 'Paid',
             dueDate: now,
             paidDate: now,
             transactionId: gatewayTxId,
         });
+        await this.recordPaymentAttempt({
+            companyId: company.id,
+            companyName: company.name,
+            contactName: company.contactName,
+            email: company.email,
+            phone: company.phone,
+            address: company.address,
+            planName,
+            planType: data.planType,
+            amount,
+            status: 'PAID',
+            transactionId: gatewayTxId,
+            authCode,
+        }).catch(() => { });
         return {
             success: true,
             message: `Subscription updated successfully to ${planName}.`,
             company: updatedCompany,
             invoice,
         };
+    }
+    async resolvePlanPricing(planNameInput, requestedPrice, isSuperadmin, billingCycleInput) {
+        const rawName = (planNameInput || 'Tier 1').trim();
+        const lower = rawName.toLowerCase();
+        const cycleUpper = String(billingCycleInput || '').trim().toUpperCase();
+        const dbPlans = await this.getPlans().catch(() => []);
+        const matchingPlan = dbPlans.find((p) => p.name.trim().toLowerCase() === lower) ||
+            dbPlans.find((p) => lower.startsWith(p.name.trim().toLowerCase())) ||
+            dbPlans.find((p) => lower.includes(p.name.trim().toLowerCase())) ||
+            null;
+        const isTrial = lower.includes('trial') ||
+            lower.includes('free') ||
+            cycleUpper === 'FREE_TRIAL' ||
+            (matchingPlan && Number(matchingPlan.price) === 0 && !lower.includes('tier'));
+        const isYearly = !isTrial &&
+            (cycleUpper === 'YEARLY' ||
+                cycleUpper === 'ANNUAL' ||
+                lower.includes('year') ||
+                lower.includes('annual'));
+        const planType = isTrial ? 'FREE_TRIAL' : isYearly ? 'YEARLY' : 'MONTHLY';
+        let canonicalName = matchingPlan?.name || rawName;
+        let maxProperties = matchingPlan?.maxProperties ?? (isTrial ? 10 : (0, companyLimits_1.isTier4PlanName)(rawName) ? companyLimits_1.TIER4_MAX_LIMIT : 10);
+        let maxUnits = matchingPlan?.maxUnits ?? ((0, companyLimits_1.isTier4PlanName)(rawName) ? companyLimits_1.TIER4_MAX_LIMIT : 10);
+        let overagePricePerUnit = 0;
+        let price = 0;
+        if (isTrial) {
+            price = 0;
+            canonicalName = matchingPlan?.name || 'Free Trial';
+        }
+        else if (matchingPlan) {
+            price = isYearly
+                ? Number(matchingPlan.yearlyPrice ?? (0, companyLimits_1.roundCents)(Number(matchingPlan.price || 15) * 12))
+                : Number(matchingPlan.price || 15);
+        }
+        else {
+            // Legacy fallback mapping
+            price = isYearly ? 120 : 15;
+        }
+        if (isSuperadmin && requestedPrice !== undefined && !isNaN(Number(requestedPrice)) && Number(requestedPrice) >= 0) {
+            price = Number(requestedPrice);
+        }
+        const now = Date.now();
+        const durationDays = isTrial ? 14 : isYearly ? 365 : 30;
+        const trialEndsAt = isTrial ? new Date(now + 14 * 24 * 60 * 60 * 1000) : null;
+        const planEndsAt = !isTrial ? new Date(now + durationDays * 24 * 60 * 60 * 1000) : null;
+        return {
+            planName: canonicalName,
+            planType,
+            price: (0, companyLimits_1.roundCents)(price),
+            isFreeTrial: isTrial,
+            durationDays,
+            trialEndsAt,
+            planEndsAt,
+            maxProperties,
+            maxUnits,
+            overagePricePerUnit,
+        };
+    }
+    async initiateCompanyUpgradePayment(params) {
+        const company = await database_1.default.company.findUnique({ where: { id: params.companyId } });
+        if (!company) {
+            throw new appError_1.AppError('Company not found.', 404, 'NOT_FOUND');
+        }
+        let amountToCharge = 0;
+        let targetPlanName = params.planName || company.planName || 'Tier 1';
+        let targetPlanType = String(params.billingCycle || company.planType || 'MONTHLY').toUpperCase() === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
+        let description = '';
+        if (params.invoiceId) {
+            await (0, tier4Billing_service_1.syncCompanyPendingOverageInvoice)(company.id).catch(() => { });
+            const invoice = await database_1.default.saaSInvoice.findFirst({
+                where: { id: params.invoiceId, companyId: company.id },
+            });
+            if (!invoice) {
+                throw new appError_1.AppError('Invoice not found for this company.', 404, 'NOT_FOUND');
+            }
+            if (invoice.status === 'Paid') {
+                throw new appError_1.AppError('This invoice is already paid.', 400, 'ALREADY_PAID');
+            }
+            if (invoice.status === 'Cancelled' || invoice.amount <= 0) {
+                throw new appError_1.AppError('No payment due on this invoice.', 400, 'NO_AMOUNT_DUE');
+            }
+            amountToCharge = (0, companyLimits_1.roundCents)(invoice.amount);
+            targetPlanName = company.planName || 'Tier 1';
+            targetPlanType = String(company.planType || 'MONTHLY').toUpperCase() === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
+            description = `Subscription Invoice (${invoice.transactionId || invoice.id}) for ${company.name}`;
+        }
+        else {
+            const pricing = await this.resolvePlanPricing(targetPlanName, undefined, false, targetPlanType);
+            if (pricing.isFreeTrial || pricing.price <= 0) {
+                throw new appError_1.AppError('Free Trial does not require payment.', 400, 'FREE_TRIAL_NO_PAYMENT');
+            }
+            targetPlanName = pricing.planName;
+            targetPlanType = pricing.planType === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
+            amountToCharge = pricing.price;
+            const activeProperties = await (0, companyLimits_1.countCompanyActiveProperties)(company.id);
+            const { extraProperties, monthlyOverageAmount } = (0, companyLimits_1.calculateExtraPropertyCharge)(activeProperties, pricing.maxProperties);
+            if (targetPlanType === 'MONTHLY' && monthlyOverageAmount > 0) {
+                amountToCharge = (0, companyLimits_1.roundCents)(amountToCharge + monthlyOverageAmount);
+            }
+            description =
+                extraProperties > 0 && targetPlanType === 'MONTHLY'
+                    ? `Plan ${targetPlanName} (Monthly + ${extraProperties} extra properties) for ${company.name}`
+                    : `Plan Upgrade: ${targetPlanName} (${targetPlanType === 'YEARLY' ? 'Annual' : 'Monthly'}) for ${company.name}`;
+        }
+        const initialLog = await this.recordPaymentAttempt({
+            companyId: company.id,
+            companyName: company.name,
+            contactName: company.contactName,
+            email: company.email,
+            phone: company.phone,
+            address: company.address,
+            planName: targetPlanName,
+            planType: targetPlanType,
+            amount: amountToCharge,
+            status: 'INITIATED',
+        });
+        const isMobile = params.platform === 'mobile';
+        const apiPrefix = params.apiPrefix || '/api/v1';
+        const useBackendCommunicator = isMobile || (!process.env.FRONTEND_URL && !params.requestOrigin);
+        const hosted = await authorizeNet_service_1.authorizeNetService.getHostedPaymentToken({
+            amount: amountToCharge,
+            planName: targetPlanName,
+            description,
+            returnBaseUrl: process.env.FRONTEND_URL || params.requestOrigin,
+            ...(useBackendCommunicator && params.backendOrigin
+                ? {
+                    communicatorUrl: `${params.backendOrigin}${apiPrefix}/auth/iframe-communicator`,
+                    returnUrl: `${params.backendOrigin}${apiPrefix}/auth/hosted-return?action=return`,
+                    cancelUrl: `${params.backendOrigin}${apiPrefix}/auth/hosted-return?action=cancel`,
+                }
+                : {}),
+        });
+        return {
+            ...hosted,
+            amount: amountToCharge,
+            planName: targetPlanName,
+            planType: targetPlanType,
+            invoiceId: params.invoiceId || null,
+            paymentAttemptId: initialLog.id,
+        };
+    }
+    async completeCompanyUpgradePayment(params) {
+        const company = await database_1.default.company.findUnique({ where: { id: params.companyId } });
+        if (!company) {
+            throw new appError_1.AppError('Company not found.', 404, 'NOT_FOUND');
+        }
+        const gatewayTxId = String(params.transactionId || '').trim();
+        if (!gatewayTxId) {
+            throw new appError_1.AppError('Payment Transaction ID is required.', 400, 'PAYMENT_REQUIRED');
+        }
+        // Idempotency guard: if this Authorize.Net transaction was already processed, return without double-extending dates
+        const alreadyProcessedInvoice = await database_1.default.saaSInvoice.findFirst({
+            where: {
+                companyId: company.id,
+                status: 'Paid',
+                OR: [
+                    { transactionId: gatewayTxId },
+                    { transactionId: { endsWith: `| ${gatewayTxId}` } },
+                ],
+            },
+        });
+        if (alreadyProcessedInvoice) {
+            const usageSummary = await (0, companyLimits_1.getCompanyUsageSummary)(company.id).catch(() => null);
+            return {
+                success: true,
+                message: 'Payment already verified and applied to your subscription.',
+                company,
+                usageSummary,
+            };
+        }
+        let expectedAmount = 0;
+        let targetPlanName = params.planName || company.planName || 'Tier 1';
+        let targetPlanType = String(params.billingCycle || company.planType || 'MONTHLY').toUpperCase() === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
+        let invoiceRecord = null;
+        let pricing = null;
+        if (params.invoiceId) {
+            await (0, tier4Billing_service_1.syncCompanyPendingOverageInvoice)(company.id).catch(() => { });
+            invoiceRecord = await database_1.default.saaSInvoice.findFirst({
+                where: { id: params.invoiceId, companyId: company.id },
+            });
+            if (!invoiceRecord) {
+                throw new appError_1.AppError('Invoice not found for this company.', 404, 'NOT_FOUND');
+            }
+            if (invoiceRecord.status === 'Paid') {
+                throw new appError_1.AppError('This invoice is already paid.', 400, 'ALREADY_PAID');
+            }
+            expectedAmount = (0, companyLimits_1.roundCents)(invoiceRecord.amount);
+            targetPlanName = company.planName || 'Tier 1';
+            targetPlanType = String(company.planType || 'MONTHLY').toUpperCase() === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
+        }
+        else {
+            pricing = await this.resolvePlanPricing(targetPlanName, undefined, false, targetPlanType);
+            if (pricing.isFreeTrial || pricing.price <= 0) {
+                throw new appError_1.AppError('Invalid paid plan selected.', 400, 'INVALID_PLAN');
+            }
+            targetPlanName = pricing.planName;
+            targetPlanType = pricing.planType === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
+            expectedAmount = pricing.price;
+            const activeProperties = await (0, companyLimits_1.countCompanyActiveProperties)(company.id);
+            const { monthlyOverageAmount } = (0, companyLimits_1.calculateExtraPropertyCharge)(activeProperties, pricing.maxProperties);
+            if (targetPlanType === 'MONTHLY' && monthlyOverageAmount > 0) {
+                expectedAmount = (0, companyLimits_1.roundCents)(expectedAmount + monthlyOverageAmount);
+            }
+        }
+        const verifyResult = await authorizeNet_service_1.authorizeNetService.verifyTransaction(gatewayTxId, expectedAmount);
+        if (!verifyResult.success) {
+            await this.recordPaymentAttempt({
+                paymentAttemptId: params.paymentAttemptId,
+                companyId: company.id,
+                companyName: company.name,
+                contactName: company.contactName,
+                email: company.email,
+                phone: company.phone,
+                address: company.address,
+                planName: targetPlanName,
+                planType: targetPlanType,
+                amount: expectedAmount,
+                status: 'FAILED',
+                transactionId: gatewayTxId,
+                failureReason: verifyResult.message,
+            }).catch(() => { });
+            throw new appError_1.AppError(`Payment verification failed: ${verifyResult.message}`, 400, 'PAYMENT_FAILED');
+        }
+        const finalAmount = verifyResult.amount || expectedAmount;
+        const authCode = verifyResult.authCode || params.authCode || null;
+        const now = new Date();
+        let updatedCompany = company;
+        if (invoiceRecord) {
+            const txTag = String(invoiceRecord.transactionId || '');
+            await database_1.default.saaSInvoice.update({
+                where: { id: invoiceRecord.id },
+                data: {
+                    status: 'Paid',
+                    paidDate: now,
+                    transactionId: `${txTag} | ${gatewayTxId}`,
+                },
+            });
+            if (txTag.startsWith('DWG-M-') || txTag.startsWith('T4-M-')) {
+                const existingEnd = company.planEndsAt ? new Date(company.planEndsAt) : null;
+                const cycleBase = existingEnd && existingEnd > now ? existingEnd : now;
+                const nextEnd = new Date(cycleBase.getTime() + 30 * 24 * 60 * 60 * 1000);
+                const nextGrace = new Date(nextEnd.getTime() + 7 * 24 * 60 * 60 * 1000);
+                updatedCompany = await database_1.default.company.update({
+                    where: { id: company.id },
+                    data: {
+                        planEndsAt: nextEnd,
+                        graceEndsAt: nextGrace,
+                        status: 'Active',
+                    },
+                });
+            }
+        }
+        else if (pricing) {
+            const durationDays = targetPlanType === 'YEARLY' ? 365 : 30;
+            const oldPlanType = String(company.planType || 'FREE_TRIAL').toUpperCase();
+            const oldPlanEndsAt = company.planEndsAt ? new Date(company.planEndsAt) : null;
+            const isSamePlanRenewal = oldPlanType !== 'FREE_TRIAL' &&
+                String(company.planName || '').trim().toLowerCase() === targetPlanName.trim().toLowerCase();
+            // Carry forward remaining active days when renewing early so zero paid days are lost
+            const cycleBase = isSamePlanRenewal && oldPlanEndsAt && oldPlanEndsAt > now ? oldPlanEndsAt : now;
+            const planEndsAt = new Date(cycleBase.getTime() + durationDays * 24 * 60 * 60 * 1000);
+            const graceEndsAt = new Date(planEndsAt.getTime() + 7 * 24 * 60 * 60 * 1000);
+            const activeProperties = await (0, companyLimits_1.countCompanyActiveProperties)(company.id);
+            const { extraProperties } = (0, companyLimits_1.calculateExtraPropertyCharge)(activeProperties, pricing.maxProperties);
+            const preservedOverageAnchor = extraProperties > 0 && isSamePlanRenewal && targetPlanType === 'YEARLY' && company.overageAnchorDate
+                ? new Date(company.overageAnchorDate)
+                : extraProperties > 0
+                    ? now
+                    : null;
+            // Void any old Pending downgrade/cycle invoices on plan upgrade/renewal
+            await database_1.default.saaSInvoice.updateMany({
+                where: {
+                    companyId: company.id,
+                    status: 'Pending',
+                    OR: [
+                        { transactionId: { startsWith: 'DWG-Y-OVG-' } },
+                        { transactionId: { startsWith: 'DWG-M-' } },
+                        { transactionId: { startsWith: 'T4-Y-OVG-' } },
+                        { transactionId: { startsWith: 'T4-M-' } },
+                    ],
+                },
+                data: { status: 'Cancelled' },
+            });
+            updatedCompany = await database_1.default.company.update({
+                where: { id: company.id },
+                data: {
+                    planName: targetPlanName,
+                    planType: targetPlanType,
+                    trialEndsAt: null,
+                    planEndsAt,
+                    graceEndsAt,
+                    overageAnchorDate: preservedOverageAnchor,
+                    maxProperties: pricing.maxProperties,
+                    maxUnits: pricing.maxUnits,
+                    status: 'Active',
+                },
+            });
+            await this.createInvoice({
+                companyId: company.id,
+                companyName: company.name,
+                planType: targetPlanType,
+                amount: finalAmount,
+                status: 'Paid',
+                dueDate: now,
+                paidDate: now,
+                transactionId: gatewayTxId,
+            });
+        }
+        await this.recordPaymentAttempt({
+            paymentAttemptId: params.paymentAttemptId,
+            companyId: company.id,
+            companyName: company.name,
+            contactName: company.contactName,
+            email: company.email,
+            phone: company.phone,
+            address: company.address,
+            planName: targetPlanName,
+            planType: targetPlanType,
+            amount: finalAmount,
+            status: 'PAID',
+            transactionId: gatewayTxId,
+            authCode,
+        }).catch(() => { });
+        const usageSummary = await (0, companyLimits_1.getCompanyUsageSummary)(company.id).catch(() => null);
+        return {
+            success: true,
+            message: invoiceRecord
+                ? 'Pending subscription invoice paid successfully.'
+                : `Plan upgraded to ${targetPlanName} (${targetPlanType === 'YEARLY' ? 'Yearly' : 'Monthly'}) successfully.`,
+            company: updatedCompany,
+            usageSummary,
+        };
+    }
+    async recordPaymentAttempt(data) {
+        const envName = (process.env.AUTHORIZE_NET_ENV || 'sandbox').trim().toLowerCase();
+        const environment = envName !== 'production' && envName !== 'live' ? 'sandbox' : 'production';
+        const normalizedEmail = (data.email || '').trim().toLowerCase() || 'unknown@example.com';
+        if (data.paymentAttemptId) {
+            const existing = await database_1.default.saaSPaymentLog.findUnique({ where: { id: data.paymentAttemptId } });
+            if (existing) {
+                return database_1.default.saaSPaymentLog.update({
+                    where: { id: existing.id },
+                    data: {
+                        ...(data.companyId !== undefined ? { companyId: data.companyId } : {}),
+                        ...(data.companyName ? { companyName: data.companyName } : {}),
+                        ...(data.contactName ? { contactName: data.contactName } : {}),
+                        ...(data.phone ? { phone: data.phone } : {}),
+                        ...(data.address ? { address: data.address } : {}),
+                        status: data.status,
+                        ...(data.transactionId !== undefined ? { transactionId: data.transactionId } : {}),
+                        ...(data.authCode !== undefined ? { authCode: data.authCode } : {}),
+                        ...(data.failureReason !== undefined ? { failureReason: data.failureReason } : {}),
+                        ...(data.paymentMethod ? { paymentMethod: data.paymentMethod } : {}),
+                    },
+                });
+            }
+        }
+        return database_1.default.saaSPaymentLog.create({
+            data: {
+                companyId: data.companyId || null,
+                companyName: data.companyName || null,
+                contactName: data.contactName || null,
+                email: normalizedEmail,
+                phone: data.phone || null,
+                address: data.address || null,
+                planName: data.planName,
+                planType: data.planType || 'MONTHLY',
+                amount: Number(data.amount) || 0,
+                status: data.status,
+                transactionId: data.transactionId || null,
+                authCode: data.authCode || null,
+                failureReason: data.failureReason || null,
+                environment,
+                paymentMethod: data.paymentMethod || 'Authorize.Net',
+            },
+        });
+    }
+    async getPaymentLogs() {
+        const logs = await database_1.default.saaSPaymentLog.findMany({
+            orderBy: { createdAt: 'desc' },
+        });
+        return logs;
     }
     async createInvoice(data) {
         let companyId = data.companyId;
@@ -1045,6 +1806,7 @@ class SuperAdminService {
             data: {
                 companyId,
                 companyName: data.companyName,
+                planType: data.planType || 'MONTHLY',
                 amount: parseFloat(data.amount),
                 status: data.status || 'Paid',
                 dueDate: data.dueDate ? new Date(data.dueDate) : new Date(),
@@ -1062,26 +1824,135 @@ class SuperAdminService {
             },
         });
     }
-    // Super Admin Stats Aggregation
+    // Super Admin Stats Aggregation (100% real DB metrics, zero hardcoded fallbacks)
     async getStats() {
-        const totalCompanies = await database_1.default.company.count();
-        const activeCompanies = await database_1.default.company.count({ where: { status: 'Active' } });
-        const totalUsers = await database_1.default.companyUser.count();
-        const totalPlans = await database_1.default.saaSPlan.count();
-        const totalInvoices = await database_1.default.saaSInvoice.count();
-        const invoiceSum = await database_1.default.saaSInvoice.aggregate({
-            _sum: { amount: true },
-        });
+        const [companies, companyUsers, tenants, owners, softDeleted, totalPlans, paidInvoices] = await Promise.all([
+            database_1.default.company.findMany({
+                select: { id: true, status: true, planName: true, planType: true, createdAt: true },
+            }),
+            database_1.default.companyUser.findMany({
+                select: { id: true, status: true, createdAt: true },
+            }),
+            database_1.default.tenant.findMany({
+                where: { status: { not: 'Inactive' } },
+                select: { id: true, status: true, createdAt: true },
+            }),
+            database_1.default.owner.findMany({
+                select: { id: true, createdAt: true },
+            }),
+            (0, restoreBinFilter_1.getSoftDeletedSets)(),
+            database_1.default.saaSPlan.count(),
+            database_1.default.saaSInvoice.findMany({
+                where: { status: 'Paid' },
+                select: { amount: true, paidDate: true, createdAt: true },
+            }),
+        ]);
+        const activeTenantsList = tenants.filter((t) => t.status === 'Active' && !softDeleted.tenants.has(t.id));
+        const activeOwnersList = owners.filter((o) => !softDeleted.owners.has(o.id));
+        const activeTeamList = companyUsers.filter((u) => u.status === 'Active');
+        const totalCompanies = companies.length;
+        const activeCompanies = companies.filter((c) => c.status === 'Active').length;
+        const activeTeamUsers = activeTeamList.length;
+        const activeTenants = activeTenantsList.length;
+        const activeOwners = activeOwnersList.length;
+        const activeUsers = activeTeamUsers + activeTenants + activeOwners;
+        const totalUsers = companyUsers.length + activeTenantsList.length + activeOwnersList.length;
+        const totalInvoices = paidInvoices.length;
+        const now = new Date();
+        const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+        const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+        const newCompaniesThisMonth = companies.filter((c) => new Date(c.createdAt) >= startOfMonth).length;
+        const newUsersThisWeek = companyUsers.filter((u) => new Date(u.createdAt) >= sevenDaysAgo).length +
+            activeTenantsList.filter((t) => new Date(t.createdAt) >= sevenDaysAgo).length +
+            activeOwnersList.filter((o) => new Date(o.createdAt) >= sevenDaysAgo).length;
+        const totalArr = paidInvoices.reduce((sum, inv) => sum + (Number(inv.amount) || 0), 0);
+        // Build last 6 calendar months buckets for real Revenue & Signup Growth charts
+        const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        const monthBuckets = [];
+        for (let offset = 5; offset >= 0; offset--) {
+            const d = new Date(now.getFullYear(), now.getMonth() - offset, 1);
+            monthBuckets.push({
+                year: d.getFullYear(),
+                month: d.getMonth(),
+                label: monthNames[d.getMonth()],
+                revenue: 0,
+                companies: 0,
+                users: 0,
+            });
+        }
+        for (const inv of paidInvoices) {
+            const dt = new Date(inv.paidDate || inv.createdAt);
+            const bucket = monthBuckets.find((b) => b.year === dt.getFullYear() && b.month === dt.getMonth());
+            if (bucket) {
+                bucket.revenue += Number(inv.amount) || 0;
+            }
+        }
+        for (const c of companies) {
+            const dt = new Date(c.createdAt);
+            const bucket = monthBuckets.find((b) => b.year === dt.getFullYear() && b.month === dt.getMonth());
+            if (bucket) {
+                bucket.companies += 1;
+            }
+        }
+        for (const u of [...companyUsers, ...activeTenantsList, ...activeOwnersList]) {
+            const dt = new Date(u.createdAt);
+            const bucket = monthBuckets.find((b) => b.year === dt.getFullYear() && b.month === dt.getMonth());
+            if (bucket) {
+                bucket.users += 1;
+            }
+        }
+        const prevMonthRev = monthBuckets[monthBuckets.length - 2]?.revenue || 0;
+        const currMonthRev = monthBuckets[monthBuckets.length - 1]?.revenue || 0;
+        let monthlyGrowth = '0%';
+        if (prevMonthRev > 0) {
+            const pct = ((currMonthRev - prevMonthRev) / prevMonthRev) * 100;
+            monthlyGrowth = `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
+        }
+        else if (currMonthRev > 0) {
+            monthlyGrowth = '+100%';
+        }
+        const retentionRate = totalCompanies > 0 ? `${Math.round((activeCompanies / totalCompanies) * 100)}%` : '0%';
+        // Real subscription plan distribution across companies
+        let freeTrialCount = 0;
+        let monthlyPlanCount = 0;
+        let yearlyPlanCount = 0;
+        for (const c of companies) {
+            const pName = (c.planName || '').toLowerCase();
+            const pType = (c.planType || '').toUpperCase();
+            if (pType === 'FREE_TRIAL' || pName.includes('trial') || pName.includes('free')) {
+                freeTrialCount++;
+            }
+            else if (pType === 'YEARLY' || pName.includes('year') || pName.includes('annual')) {
+                yearlyPlanCount++;
+            }
+            else {
+                monthlyPlanCount++;
+            }
+        }
+        const planDistribution = [
+            { name: '14-Day Free Trial', value: freeTrialCount },
+            { name: 'Monthly Plan', value: monthlyPlanCount },
+            { name: 'Yearly Plan', value: yearlyPlanCount },
+        ].filter((item) => item.value > 0);
         return {
             totalCompanies,
             activeCompanies,
             totalUsers,
+            activeUsers,
+            activeTeamUsers,
+            activeTenants,
+            activeOwners,
             totalPlans,
             totalInvoices,
-            totalArr: invoiceSum._sum.amount || 149700,
-            monthlyGrowth: '12.4%',
+            totalArr,
+            newCompaniesThisMonth,
+            newUsersThisWeek,
+            monthlyGrowth,
+            retentionRate,
             activeSubscriptions: activeCompanies,
-            storageUsed: '48.5 GB',
+            planDistribution,
+            revenueSeries: monthBuckets.map((b) => ({ name: b.label, revenue: b.revenue })),
+            growthSeries: monthBuckets.map((b) => ({ name: b.label, companies: b.companies, users: b.users })),
         };
     }
     // Platform Settings

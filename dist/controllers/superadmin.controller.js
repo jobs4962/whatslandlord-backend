@@ -180,6 +180,15 @@ class SuperAdminController {
             next(error);
         }
     }
+    async getPaymentLogs(req, res, next) {
+        try {
+            const logs = await superadmin_service_1.superAdminService.getPaymentLogs();
+            return (0, apiResponse_1.sendSuccess)({ res, data: logs });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
     async createInvoice(req, res, next) {
         try {
             const invoice = await superadmin_service_1.superAdminService.createInvoice(req.body);
@@ -193,6 +202,80 @@ class SuperAdminController {
         try {
             const result = await superadmin_service_1.superAdminService.processSubscriptionPayment(req.body);
             return (0, apiResponse_1.sendSuccess)({ res, data: result });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    async initiateUpgradePayment(req, res, next) {
+        try {
+            const companyId = req.user?.companyId || req.body?.companyId;
+            if (!companyId) {
+                return res.status(400).json({ success: false, message: 'Company context is required.' });
+            }
+            const { planName, billingCycle, invoiceId, platform } = req.body || {};
+            const requestOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+            const rawHost = req.get('x-forwarded-host') || req.get('host') || '';
+            const rawProto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+            const backendOrigin = rawHost ? `${rawHost.includes('railway.app') ? 'https' : rawProto}://${rawHost}` : '';
+            const apiPrefix = process.env.API_PREFIX || '/api/v1';
+            const result = await superadmin_service_1.superAdminService.initiateCompanyUpgradePayment({
+                companyId,
+                planName,
+                billingCycle,
+                invoiceId,
+                platform,
+                requestOrigin,
+                backendOrigin,
+                apiPrefix,
+            });
+            return (0, apiResponse_1.sendSuccess)({ res, data: result, message: 'Upgrade checkout session initialized.' });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    async confirmUpgradePayment(req, res, next) {
+        try {
+            const companyId = req.user?.companyId || req.body?.companyId;
+            if (!companyId) {
+                return res.status(400).json({ success: false, message: 'Company context is required.' });
+            }
+            const { planName, billingCycle, invoiceId, transactionId, authCode, paymentAttemptId } = req.body || {};
+            const result = await superadmin_service_1.superAdminService.completeCompanyUpgradePayment({
+                companyId,
+                planName,
+                billingCycle,
+                invoiceId,
+                transactionId,
+                authCode,
+                paymentAttemptId,
+            });
+            return (0, apiResponse_1.sendSuccess)({ res, data: result, message: result.message });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    async logUpgradeAttempt(req, res, next) {
+        try {
+            const companyId = req.user?.companyId || req.body?.companyId;
+            const { paymentAttemptId, status, failureReason, transactionId, authCode, planName, billingCycle, amount } = req.body || {};
+            const allowedStatus = status === 'CANCELLED' ? 'CANCELLED' : 'FAILED';
+            const pricing = await superadmin_service_1.superAdminService.resolvePlanPricing(planName, undefined, false, billingCycle);
+            const saved = await superadmin_service_1.superAdminService.recordPaymentAttempt({
+                paymentAttemptId,
+                companyId: companyId || null,
+                email: req.user?.email || 'unknown@example.com',
+                planName: pricing.planName,
+                planType: pricing.planType,
+                amount: typeof amount === 'number' && amount > 0 ? amount : pricing.price,
+                status: allowedStatus,
+                transactionId: transactionId || null,
+                authCode: authCode || null,
+                failureReason: failureReason || (allowedStatus === 'CANCELLED' ? 'User cancelled upgrade checkout.' : 'Upgrade payment failed.'),
+            });
+            return (0, apiResponse_1.sendSuccess)({ res, data: saved });
         }
         catch (error) {
             next(error);

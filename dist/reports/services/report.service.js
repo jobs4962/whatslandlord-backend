@@ -7,6 +7,7 @@ exports.reportService = exports.ReportService = void 0;
 const report_repository_1 = require("../repositories/report.repository");
 const database_1 = __importDefault(require("../../config/database"));
 const appError_1 = require("../../utils/appError");
+const restoreBinFilter_1 = require("../../utils/restoreBinFilter");
 class ReportService {
     reportRepository;
     constructor() {
@@ -241,6 +242,7 @@ class ReportService {
             companyId,
             propertyIds: allowedProperties,
             propertyId: query.propertyId,
+            search: query.search,
             page,
             limit,
         });
@@ -307,6 +309,7 @@ class ReportService {
             unitId: query.unitId,
             tenantId: query.tenantId,
             status: query.status,
+            search: query.search,
             startDate: query.startDate ? new Date(query.startDate) : undefined,
             endDate: query.endDate ? new Date(query.endDate) : undefined,
             page,
@@ -629,6 +632,7 @@ class ReportService {
         // 3. Process Completed / Closed Work Orders & Service Requests as Operating Expenses (no Open/InProgress/Estimated/Deleted items)
         const seenExpenseIds = new Set();
         const softDeletedUnitsSet = new Set(softDeleted.units);
+        const softDeletedSets = await (0, restoreBinFilter_1.getSoftDeletedSets)(companyId);
         workOrders.forEach((wo) => {
             if (!wo || !wo.id || seenExpenseIds.has(wo.id) || softDeletedWorkOrdersSet.has(wo.id))
                 return;
@@ -641,7 +645,7 @@ class ReportService {
             if (cost <= 0)
                 return;
             const matchedUnit = resolveUnitFromPropAndNumber(wo.propertyId, wo.unitNumber);
-            if (matchedUnit && softDeletedUnitsSet.has(matchedUnit.id))
+            if ((matchedUnit && softDeletedUnitsSet.has(matchedUnit.id)) || (0, restoreBinFilter_1.isDeletedUnitRecord)(softDeletedSets, wo.propertyId, wo.unitNumber))
                 return;
             seenExpenseIds.add(wo.id);
             const categoryName = wo.vendor?.serviceType
@@ -672,7 +676,7 @@ class ReportService {
                 return;
             }
             const matchedUnit = resolveUnitFromPropAndNumber(sr.propertyId, sr.unitNumber);
-            if (matchedUnit && softDeletedUnitsSet.has(matchedUnit.id)) {
+            if ((matchedUnit && softDeletedUnitsSet.has(matchedUnit.id)) || (0, restoreBinFilter_1.isDeletedUnitRecord)(softDeletedSets, sr.propertyId, sr.unitNumber)) {
                 return;
             }
             const baseActual = Number(sr.labourCost || sr.cost || 0);
@@ -788,28 +792,32 @@ class ReportService {
         const totalIncome = Number(income.reduce((acc, curr) => acc + curr.amount, 0).toFixed(2));
         const totalExpenses = Number(expenses.reduce((acc, curr) => acc + curr.amount, 0).toFixed(2));
         const netProfit = Number((totalIncome - totalExpenses).toFixed(2));
+        const page = parseInt(query.page) || 1;
+        const limit = parseInt(query.limit) || 50;
+        const skip = (page - 1) * limit;
+        const paginatedTransactions = transactions.slice(skip, skip + limit);
         return {
             data: {
                 income,
                 expenses,
-                transactions,
+                transactions: paginatedTransactions,
                 summary: {
                     totalIncome,
                     totalExpenses,
                     netProfit,
                 },
             },
-            transactions,
+            transactions: paginatedTransactions,
             summary: {
                 totalIncome,
                 totalExpenses,
                 netProfit,
             },
             pagination: {
-                page: 1,
-                limit: transactions.length || 50,
+                page,
+                limit,
                 totalRecords: transactions.length,
-                totalPages: transactions.length > 0 ? 1 : 0,
+                totalPages: Math.ceil(transactions.length / limit) || (transactions.length > 0 ? 1 : 0),
             },
         };
     }
@@ -832,6 +840,7 @@ class ReportService {
             propertyId: query.propertyId,
             status: query.status,
             priority: query.priority,
+            search: query.search,
             startDate: query.startDate ? new Date(query.startDate) : undefined,
             endDate: query.endDate ? new Date(query.endDate) : undefined,
             page,
@@ -902,6 +911,7 @@ class ReportService {
             tenantId: query.tenantId,
             paymentMethod: query.paymentMethod,
             status: query.status,
+            search: query.search,
             startDate: query.startDate ? new Date(query.startDate) : undefined,
             endDate: query.endDate ? new Date(query.endDate) : undefined,
             page,
@@ -961,6 +971,10 @@ class ReportService {
             data,
             summary: {
                 totalCollectedAmount: result.summary?.totalCollectedAmount ?? totalCollectedAmount,
+                fullPaidAmount: result.summary?.fullPaidAmount ?? totalCollectedAmount,
+                fullPaidCount: result.summary?.fullPaidCount ?? data.length,
+                partialPaidAmount: result.summary?.partialPaidAmount ?? 0,
+                partialPaidCount: result.summary?.partialPaidCount ?? 0,
                 totalTransactions: result.summary?.totalTransactions ?? data.length,
                 averageTransaction: result.summary?.averageTransaction ?? averageTransaction,
                 topMethod,

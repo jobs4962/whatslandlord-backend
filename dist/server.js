@@ -15,6 +15,8 @@ const database_1 = __importDefault(require("./config/database"));
 const node_cron_1 = __importDefault(require("node-cron"));
 const companyHelper_js_1 = require("./utils/companyHelper.js");
 const billingAutomation_service_1 = require("./services/billingAutomation.service");
+const tier4Billing_service_1 = require("./services/tier4Billing.service");
+const invoiceReconciliation_service_1 = require("./services/invoiceReconciliation.service");
 async function bootstrapDb() {
     try {
         logger_1.logger.info('⚙️ Bootstrapping database schema with new columns...');
@@ -57,6 +59,19 @@ async function bootstrapDb() {
                 }
             });
         }
+        const companyTableCols = [
+            'ALTER TABLE companies ADD COLUMN address VARCHAR(500) NULL;',
+            'ALTER TABLE companies ADD COLUMN overageAnchorDate DATETIME(3) NULL;',
+            'ALTER TABLE saas_plans ADD COLUMN yearlyPrice DOUBLE NULL;',
+            'ALTER TABLE saas_plans ADD COLUMN overagePricePerUnit DOUBLE NULL;'
+        ];
+        for (const sql of companyTableCols) {
+            await database_1.default.$executeRawUnsafe(sql).catch((e) => {
+                if (!e.message.includes('1060') && !e.message.includes('Duplicate column')) {
+                    logger_1.logger.warn(`DDL execution warning: ${e.message}`);
+                }
+            });
+        }
         // Ensure restore_bin table exists
         await database_1.default.$executeRawUnsafe(`
       CREATE TABLE IF NOT EXISTS restore_bin (
@@ -75,6 +90,34 @@ async function bootstrapDb() {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
     `).catch((e) => {
             logger_1.logger.warn(`restore_bin table init warning: ${e.message}`);
+        });
+        // Ensure saas_payment_logs table exists for recording Pass/Fail/Cancelled SaaS payment history
+        await database_1.default.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS saas_payment_logs (
+        id VARCHAR(191) NOT NULL PRIMARY KEY,
+        companyId VARCHAR(191) NULL,
+        companyName VARCHAR(255) NULL,
+        contactName VARCHAR(255) NULL,
+        email VARCHAR(255) NOT NULL,
+        phone VARCHAR(100) NULL,
+        address VARCHAR(500) NULL,
+        planName VARCHAR(191) NOT NULL,
+        planType VARCHAR(50) NOT NULL DEFAULT 'MONTHLY',
+        amount DOUBLE NOT NULL,
+        status VARCHAR(50) NOT NULL DEFAULT 'INITIATED',
+        transactionId VARCHAR(191) NULL,
+        authCode VARCHAR(191) NULL,
+        failureReason TEXT NULL,
+        environment VARCHAR(50) NOT NULL DEFAULT 'sandbox',
+        paymentMethod VARCHAR(100) NOT NULL DEFAULT 'Authorize.Net',
+        createdAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        updatedAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+        INDEX idx_spl_email (email),
+        INDEX idx_spl_company (companyId),
+        INDEX idx_spl_status (status)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `).catch((e) => {
+            logger_1.logger.warn(`saas_payment_logs table init warning: ${e.message}`);
         });
         // Ensure conversations and chat_messages tables exist
         await database_1.default.$executeRawUnsafe(`
@@ -164,6 +207,7 @@ async function bootstrapDb() {
       DELETE FROM rent_payments WHERE unitId IS NOT NULL AND unitId NOT IN (SELECT id FROM units);
     `).catch(() => { });
         logger_1.logger.info('🛡️ Orphaned leases, move_outs, and rent_payments auto-cleaned successfully.');
+        await (0, invoiceReconciliation_service_1.ensurePaymentAllocationsTable)();
         logger_1.logger.info('✅ Database schema bootstrap completed.');
     }
     catch (error) {
@@ -176,12 +220,18 @@ database_1.default.$connect()
     logger_1.logger.info('🔌 MySQL Database connected successfully via Prisma Client!');
     await bootstrapDb();
     await (0, companyHelper_js_1.autoHealMissingCompanyIds)();
+    (0, invoiceReconciliation_service_1.reconcileAllTenantsWithPayments)()
+        .then((count) => logger_1.logger.info(`✅ Reconciled invoices & payments for ${count} tenants.`))
+        .catch((e) => logger_1.logger.warn(`⚠️ Startup invoice reconciliation warning: ${e?.message || e}`));
     // Background auto-billing scheduled via daily cron (America/New_York)
     // Schedule daily cron job at 00:05 AM US Eastern Time (America/New_York)
     node_cron_1.default.schedule('5 0 * * *', () => {
         logger_1.logger.info('⏰ Running daily midnight billing cron (America/New_York)...');
         (0, billingAutomation_service_1.generateAutoInvoices)().catch(e => logger_1.logger.error(e, 'Cron auto-invoices error'));
         (0, billingAutomation_service_1.generateAutoLateFees)().catch(e => logger_1.logger.error(e, 'Cron auto-late-fees error'));
+        (0, tier4Billing_service_1.processTier4SaaSBilling)()
+            .then(r => logger_1.logger.info(`💳 Tier 4 SaaS billing cron checked ${r.processed} companies, created ${r.created} cycle invoices.`))
+            .catch(e => logger_1.logger.error(e, 'Cron Tier 4 SaaS billing error'));
     }, {
         timezone: 'America/New_York'
     });

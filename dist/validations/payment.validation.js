@@ -22,6 +22,14 @@ exports.createPaymentSchema = zod_1.z.object({
         amount: (0, validationHelpers_1.safeNumberSchema)(zod_1.z.number().gt(0, 'Payment amount must be greater than zero')),
         referenceNumber: zod_1.z.string().trim().max(100).optional(),
         invoiceId: zod_1.z.string().uuid('Invalid invoice ID format').optional().nullable(),
+        invoiceIds: zod_1.z.array(zod_1.z.string().uuid('Invalid invoice ID format')).optional(),
+        invoiceAllocations: zod_1.z
+            .array(zod_1.z.object({
+            invoiceId: zod_1.z.string().uuid('Invalid invoice ID format'),
+            amount: (0, validationHelpers_1.safeNumberSchema)(zod_1.z.number().gt(0, 'Allocated amount must be positive')).optional(),
+        }))
+            .optional(),
+        requireInvoice: zod_1.z.boolean().optional(),
         tenantId: zod_1.z.string().uuid('Invalid tenant ID format').optional().nullable(),
         propertyId: zod_1.z.string().uuid('Invalid property ID format').optional().nullable(),
         unitId: zod_1.z.string().uuid('Invalid unit ID format').optional().nullable(),

@@ -4,18 +4,99 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.unitController = exports.UnitController = void 0;
+const bcrypt_1 = __importDefault(require("bcrypt"));
 const database_1 = __importDefault(require("../config/database"));
 const apiResponse_1 = require("../utils/apiResponse");
 const appError_1 = require("../utils/appError");
+const restoreBinFilter_1 = require("../utils/restoreBinFilter");
+const permanentDeleteHelper_1 = require("../utils/permanentDeleteHelper");
+const email_service_1 = require("../services/email.service");
+const companyLimits_1 = require("../utils/companyLimits");
 const billingAutomation_service_1 = require("../services/billingAutomation.service");
 class UnitController {
+    async checkLimit(req, res, next) {
+        try {
+            const companyId = req.user?.companyId;
+            const body = req.body || {};
+            const unitNumbers = Array.isArray(body.unitNumbers)
+                ? body.unitNumbers.map((u) => String(u || '').trim()).filter(Boolean)
+                : [];
+            const count = Math.max(1, Number(body.count) || unitNumbers.length || 1);
+            const propertyId = body.propertyId ? String(body.propertyId).trim() : '';
+            const buildingId = body.buildingId ? String(body.buildingId).trim() : '';
+            // 1. Check SaaS subscription unit limit
+            const result = await (0, companyLimits_1.assertUnitLimit)(companyId, count);
+            // 2. Check duplicate unit numbers inside the same submission batch
+            if (unitNumbers.length > 1) {
+                const seen = new Set();
+                for (const num of unitNumbers) {
+                    const norm = num.toLowerCase();
+                    if (seen.has(norm)) {
+                        throw new appError_1.AppError(`Duplicate unit number '${num}' found in your form. Please use unique unit numbers — no units were saved.`, 400, 'DUPLICATE_UNIT');
+                    }
+                    seen.add(norm);
+                }
+            }
+            // 3. Check Property/Building unit capacity & DB duplicate unit numbers BEFORE creating any unit
+            if (propertyId) {
+                const property = await database_1.default.property.findFirst({
+                    where: companyId ? { id: propertyId, companyId } : { id: propertyId },
+                });
+                if (!property) {
+                    throw new appError_1.AppError('Property not found.', 404, 'NOT_FOUND');
+                }
+                const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(companyId);
+                const deletedUnitIds = Array.from(softDeleted.units);
+                let targetBuilding = buildingId
+                    ? await database_1.default.building.findFirst({
+                        where: companyId ? { id: buildingId, property: { companyId } } : { id: buildingId },
+                    })
+                    : null;
+                if (!targetBuilding) {
+                    targetBuilding = await database_1.default.building.findFirst({
+                        where: { propertyId },
+                    });
+                }
+                if (targetBuilding && targetBuilding.unitsCount > 0) {
+                    const currentBuildingUnits = await database_1.default.unit.count({
+                        where: {
+                            buildingId: targetBuilding.id,
+                            ...(deletedUnitIds.length > 0 ? { id: { notIn: deletedUnitIds } } : {}),
+                        },
+                    });
+                    if (currentBuildingUnits + count > targetBuilding.unitsCount) {
+                        throw new appError_1.AppError(`Cannot add ${count} unit(s). Property '${property.name}' is restricted to a maximum of ${targetBuilding.unitsCount} units (current: ${currentBuildingUnits}). No units were saved.`, 400, 'PROPERTY_CAPACITY_REACHED');
+                    }
+                }
+                if (unitNumbers.length > 0) {
+                    const existingUnits = await database_1.default.unit.findMany({
+                        where: {
+                            propertyId,
+                            ...(deletedUnitIds.length > 0 ? { id: { notIn: deletedUnitIds } } : {}),
+                        },
+                        select: { unitNumber: true },
+                    });
+                    const existingSet = new Set(existingUnits.map((u) => String(u.unitNumber || '').trim().toLowerCase()));
+                    const dup = unitNumbers.find((n) => existingSet.has(n.toLowerCase()));
+                    if (dup) {
+                        throw new appError_1.AppError(`Unit '${dup}' already exists in '${property.name}'. No units were saved.`, 400, 'DUPLICATE_UNIT');
+                    }
+                }
+            }
+            return (0, apiResponse_1.sendSuccess)({ res, data: { allowed: true, count, ...result } });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
     async getAll(req, res, next) {
         try {
             const companyId = req.user?.companyId;
             if (!companyId && req.user?.roleName !== 'SuperAdmin' && req.user?.role !== 'SuperAdmin') {
                 return (0, apiResponse_1.sendSuccess)({ res, data: [] });
             }
-            const units = await database_1.default.unit.findMany({
+            const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(companyId);
+            const rawUnits = await database_1.default.unit.findMany({
                 where: {
                     property: {
                         status: { notIn: ['Inactive', 'Deleted'] },
@@ -37,6 +118,9 @@ class UnitController {
                     },
                 },
             });
+            const units = rawUnits.filter((u) => !softDeleted.units.has(u.id) &&
+                !softDeleted.properties.has(u.propertyId) &&
+                !softDeleted.inactiveProperties.has(u.propertyId));
             return (0, apiResponse_1.sendSuccess)({ res, data: units });
         }
         catch (error) {
@@ -78,16 +162,7 @@ class UnitController {
             const { propertyId, buildingId, unitNumber, floor, bedrooms, bathrooms, squareFootage, rentAmount, securityDeposit, availabilityDate, status, isLateFeeEnabled, lateFeeType, lateFeeAmount, lateFeeGraceDays, } = req.body;
             const companyId = req.user?.companyId;
             if (companyId) {
-                const company = await database_1.default.company.findUnique({ where: { id: companyId } });
-                if (company) {
-                    const totalUnitsCount = await database_1.default.unit.count({
-                        where: { property: { companyId } },
-                    });
-                    const maxUnitsLimit = company.maxUnits || 500;
-                    if (totalUnitsCount >= maxUnitsLimit) {
-                        throw new appError_1.AppError(`Unit creation limit reached! Your plan (${company.planName}) permits up to ${maxUnitsLimit} units. Please upgrade your subscription plan.`, 403, 'PLAN_LIMIT_EXCEEDED');
-                    }
-                }
+                await (0, companyLimits_1.assertUnitLimit)(companyId, 1);
             }
             let targetPropertyId = propertyId;
             let property = null;
@@ -260,12 +335,10 @@ class UnitController {
             if (!check)
                 throw new appError_1.AppError('Unit not found.', 404, 'NOT_FOUND');
             await database_1.default.$transaction(async (tx) => {
-                await tx.invoice.deleteMany({ where: { unitNumber: check?.unitNumber, propertyId: check?.propertyId } });
-                await tx.rentPayment.deleteMany({ where: { unitId: id } });
-                await tx.moveIn.deleteMany({ where: { unitId: id } });
-                await tx.moveOut.deleteMany({ where: { unitId: id } });
-                await tx.lease.deleteMany({ where: { unitId: id } });
-                await tx.unit.delete({ where: { id } });
+                await (0, permanentDeleteHelper_1.purgeUnitPermanently)(tx, id, {
+                    propertyId: check?.propertyId,
+                    unitNumber: check?.unitNumber,
+                });
             });
             return (0, apiResponse_1.sendSuccess)({ res, data: { success: true } });
         }
@@ -319,16 +392,7 @@ class UnitController {
             const companyId = req.user?.companyId;
             // Plan limit verification
             if (companyId) {
-                const company = await database_1.default.company.findUnique({ where: { id: companyId } });
-                if (company) {
-                    const totalUnitsCount = await database_1.default.unit.count({
-                        where: { property: { companyId } },
-                    });
-                    const maxUnitsLimit = company.maxUnits || 500;
-                    if (totalUnitsCount + units.length > maxUnitsLimit) {
-                        throw new appError_1.AppError(`Import exceeds your plan limit! Your plan allows up to ${maxUnitsLimit} units. Current: ${totalUnitsCount}, Attempting to import: ${units.length}.`, 403, 'PLAN_LIMIT_EXCEEDED');
-                    }
-                }
+                await (0, companyLimits_1.assertUnitLimit)(companyId, units.length);
             }
             // Fetch all accessible properties
             const existingProperties = await database_1.default.property.findMany({
@@ -889,6 +953,259 @@ class UnitController {
                     skippedCount: skippedDuplicates.length,
                 },
             });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    /**
+     * Atomic 1-call creation for an Occupied unit + Tenant + Lease + Monthly Invoices/Payments.
+     * Rolls back completely if any step fails so partial Occupied units are never created.
+     */
+    async createOccupied(req, res, next) {
+        try {
+            const { unit = {}, tenant = {}, billingEntries = [] } = req.body || {};
+            const companyId = req.user?.companyId;
+            if (!unit.unitNumber || !String(unit.unitNumber).trim()) {
+                throw new appError_1.AppError('Unit Number is required.', 400, 'VALIDATION_ERROR');
+            }
+            if (!tenant.firstName || !String(tenant.firstName).trim() || !tenant.lastName || !String(tenant.lastName).trim()) {
+                throw new appError_1.AppError('Resident first and last name are required.', 400, 'VALIDATION_ERROR');
+            }
+            if (companyId) {
+                await (0, companyLimits_1.assertUnitLimit)(companyId, 1);
+            }
+            let targetPropertyId = unit.propertyId;
+            let property = null;
+            if (targetPropertyId) {
+                property = await database_1.default.property.findFirst({
+                    where: companyId ? { id: targetPropertyId, companyId } : { id: targetPropertyId },
+                });
+                if (!property) {
+                    throw new appError_1.AppError('Property not found.', 404, 'NOT_FOUND');
+                }
+            }
+            else {
+                property = await database_1.default.property.findFirst({
+                    where: companyId ? { companyId } : {},
+                });
+                if (!property) {
+                    throw new appError_1.AppError('Please create a property before adding units.', 404, 'NOT_FOUND');
+                }
+            }
+            targetPropertyId = property.id;
+            const unitNumTrimmed = String(unit.unitNumber).trim();
+            let finalBuildingId = unit.buildingId;
+            if (finalBuildingId) {
+                const existingBuilding = await database_1.default.building.findFirst({
+                    where: companyId ? { id: finalBuildingId, property: { companyId } } : { id: finalBuildingId },
+                    include: { property: true },
+                });
+                if (!existingBuilding) {
+                    finalBuildingId = undefined;
+                }
+                else if (existingBuilding.unitsCount > 0) {
+                    const currentUnitsCount = await database_1.default.unit.count({ where: { buildingId: finalBuildingId } });
+                    if (currentUnitsCount >= existingBuilding.unitsCount) {
+                        const propName = property?.name || existingBuilding.property?.name || 'Property';
+                        throw new appError_1.AppError(`Cannot add unit. Property '${propName}' is restricted to a maximum of ${existingBuilding.unitsCount} units.`, 400, 'PROPERTY_CAPACITY_REACHED');
+                    }
+                }
+            }
+            if (!finalBuildingId) {
+                let building = await database_1.default.building.findFirst({ where: { propertyId: targetPropertyId } });
+                if (!building) {
+                    building = await database_1.default.building.create({
+                        data: {
+                            propertyId: targetPropertyId,
+                            name: 'Main Building',
+                            floors: 1,
+                            unitsCount: 1,
+                        },
+                    });
+                }
+                finalBuildingId = building.id;
+                if (building.unitsCount > 0) {
+                    const currentUnitsCount = await database_1.default.unit.count({ where: { buildingId: finalBuildingId } });
+                    if (currentUnitsCount >= building.unitsCount) {
+                        throw new appError_1.AppError(`Cannot add unit. Property '${property.name}' is restricted to a maximum of ${building.unitsCount} units.`, 400, 'PROPERTY_CAPACITY_REACHED');
+                    }
+                }
+            }
+            const existingUnit = await database_1.default.unit.findFirst({
+                where: { propertyId: targetPropertyId, unitNumber: unitNumTrimmed },
+            });
+            if (existingUnit) {
+                throw new appError_1.AppError(`Unit "${unitNumTrimmed}" already exists in this property.`, 400, 'DUPLICATE_UNIT');
+            }
+            const normEmail = tenant.email ? String(tenant.email).toLowerCase().trim() : '';
+            const rawPassword = tenant.password ? String(tenant.password).trim() : '';
+            const passwordHash = rawPassword ? await bcrypt_1.default.hash(rawPassword, 10) : null;
+            let existingTenant = null;
+            let existingUser = null;
+            if (normEmail) {
+                existingTenant = await database_1.default.tenant.findFirst({ where: { email: normEmail } });
+                existingUser = await database_1.default.user.findFirst({ where: { email: normEmail } });
+                if (!existingTenant && existingUser) {
+                    const [activeCompany, activeOwner] = await Promise.all([
+                        database_1.default.company.findFirst({ where: { email: normEmail } }),
+                        database_1.default.owner.findFirst({ where: { email: normEmail } }),
+                    ]);
+                    if (activeCompany || activeOwner) {
+                        throw new appError_1.AppError('Email address is already registered.', 400, 'DUPLICATE_EMAIL');
+                    }
+                }
+            }
+            const result = await database_1.default.$transaction(async (tx) => {
+                const createdUnit = await tx.unit.create({
+                    data: {
+                        propertyId: targetPropertyId,
+                        buildingId: finalBuildingId,
+                        unitNumber: unitNumTrimmed,
+                        floor: parseInt(String(unit.floor || '1')),
+                        bedrooms: parseInt(String(unit.bedrooms || '1')),
+                        bathrooms: parseFloat(String(unit.bathrooms || '1.0')),
+                        squareFootage: parseFloat(String(unit.squareFootage || '0')),
+                        rentAmount: parseFloat(String(unit.rentAmount || '0')),
+                        securityDeposit: parseFloat(String(unit.securityDeposit || '0')),
+                        availabilityDate: new Date(unit.availabilityDate || Date.now()),
+                        status: unit.status || 'Occupied',
+                        isLateFeeEnabled: unit.isLateFeeEnabled !== undefined ? Boolean(unit.isLateFeeEnabled) : false,
+                        lateFeeType: unit.lateFeeType || 'FLAT',
+                        lateFeeAmount: unit.lateFeeAmount !== undefined && unit.lateFeeAmount !== null && unit.lateFeeAmount !== '' ? parseFloat(String(unit.lateFeeAmount)) : null,
+                        lateFeeGraceDays: unit.lateFeeGraceDays !== undefined && unit.lateFeeGraceDays !== null && unit.lateFeeGraceDays !== '' ? parseInt(String(unit.lateFeeGraceDays)) : null,
+                    },
+                });
+                const tenantData = {
+                    firstName: String(tenant.firstName).trim(),
+                    lastName: String(tenant.lastName).trim(),
+                    email: normEmail || null,
+                    phone: tenant.phone || null,
+                    unitId: createdUnit.id,
+                    status: 'Active',
+                    companyId,
+                    dob: tenant.dob || null,
+                    nationality: tenant.nationality || tenant.gender || null,
+                    idType: tenant.idType || null,
+                    idNumber: tenant.idNumber || null,
+                    emergencyName: tenant.emergencyName || null,
+                    emergencyRelationship: tenant.emergencyRelationship || null,
+                    emergencyPhone: tenant.emergencyPhone || null,
+                    employer: tenant.employer || null,
+                    position: tenant.position || null,
+                    monthlyIncome: tenant.monthlyIncome ? Number(tenant.monthlyIncome) : null,
+                    employmentStatus: tenant.employmentStatus || null,
+                    currentAddress: tenant.currentAddress || null,
+                    preferredName: tenant.preferredName || null,
+                    altPhone: tenant.altPhone || null,
+                    moveInDate: tenant.moveInDate || null,
+                    invoiceStartDate: tenant.invoiceStartDate || tenant.moveInDate || null,
+                    gender: tenant.gender || null,
+                    previousBalance: tenant.previousBalance !== undefined && tenant.previousBalance !== '' ? Number(tenant.previousBalance) : 0,
+                    openingBalance: tenant.openingBalance !== undefined && tenant.openingBalance !== '' ? Number(tenant.openingBalance) : (tenant.previousBalance ? Number(tenant.previousBalance) : 0),
+                };
+                let savedTenant;
+                if (existingTenant) {
+                    savedTenant = await tx.tenant.update({
+                        where: { id: existingTenant.id },
+                        data: tenantData,
+                    });
+                }
+                else {
+                    if (existingUser && normEmail) {
+                        await tx.user.deleteMany({ where: { email: normEmail } });
+                    }
+                    savedTenant = await tx.tenant.create({
+                        data: tenantData,
+                    });
+                    if (passwordHash && normEmail) {
+                        let role = await tx.role.findFirst({ where: { name: 'Tenant' } });
+                        if (!role) {
+                            role = await tx.role.create({ data: { name: 'Tenant', description: 'Tenant role' } });
+                        }
+                        await tx.user.create({
+                            data: {
+                                email: normEmail,
+                                passwordHash,
+                                firstName: tenantData.firstName || 'Tenant',
+                                lastName: tenantData.lastName || 'User',
+                                phone: tenantData.phone || null,
+                                roleId: role.id,
+                                companyId,
+                            },
+                        });
+                    }
+                }
+                const startDate = tenant.moveInDate && !isNaN(new Date(tenant.moveInDate).getTime())
+                    ? new Date(tenant.moveInDate)
+                    : new Date();
+                const endDate = new Date(startDate);
+                endDate.setFullYear(endDate.getFullYear() + 1);
+                const createdLease = await tx.lease.create({
+                    data: {
+                        tenantId: savedTenant.id,
+                        propertyId: targetPropertyId,
+                        unitId: createdUnit.id,
+                        startDate,
+                        endDate,
+                        rentAmount: parseFloat(String(unit.rentAmount || '0')),
+                        depositAmount: parseFloat(String(unit.securityDeposit || '0')),
+                        status: 'Active',
+                        companyId,
+                    },
+                });
+                const tenantFullName = `${tenantData.firstName} ${tenantData.lastName}`.trim();
+                const entries = Array.isArray(billingEntries) ? billingEntries : [];
+                for (const entry of entries) {
+                    const invAmount = Number(entry.amount || 0);
+                    const paidAmt = Number(entry.paidAmount || 0);
+                    const balAmt = entry.balance !== undefined ? Number(entry.balance) : Math.max(0, invAmount - paidAmt);
+                    const dueStr = entry.dueDate ? String(entry.dueDate).split('T')[0] : new Date().toISOString().split('T')[0];
+                    await tx.invoice.create({
+                        data: {
+                            tenantId: savedTenant.id,
+                            tenantName: tenantFullName,
+                            propertyId: targetPropertyId,
+                            propertyName: property.name || unit.propertyName || 'Property',
+                            unitNumber: unitNumTrimmed,
+                            dueDate: dueStr,
+                            amount: invAmount,
+                            paidAmount: paidAmt,
+                            balance: balAmt,
+                            status: entry.status || (paidAmt >= invAmount ? 'Paid' : paidAmt > 0 ? 'Partially Paid' : 'Overdue'),
+                            lineItems: JSON.stringify(entry.lineItems || []),
+                            companyId,
+                        },
+                    });
+                    if (paidAmt > 0) {
+                        const dueDt = new Date(dueStr);
+                        const safeDt = isNaN(dueDt.getTime()) ? new Date() : dueDt;
+                        await tx.rentPayment.create({
+                            data: {
+                                tenantId: savedTenant.id,
+                                propertyId: targetPropertyId,
+                                unitId: createdUnit.id,
+                                leaseId: createdLease.id,
+                                amount: paidAmt,
+                                dueDate: safeDt,
+                                paidDate: safeDt,
+                                status: entry.paymentStatus || (entry.status === 'Partially Paid' ? 'PartiallyPaid' : 'Paid'),
+                                paymentMethod: entry.paymentMethod || (entry.status === 'Partially Paid' ? 'Offline_Partial' : 'Offline'),
+                                referenceNumber: `RCP-OCCUPIED-${Math.floor(100000 + Math.random() * 900000)}`,
+                                createdBy: 'Manager',
+                                companyId,
+                            },
+                        });
+                    }
+                }
+                return { unit: createdUnit, tenant: savedTenant, lease: createdLease };
+            }, { timeout: 20000 });
+            if (companyId && normEmail && !existingTenant) {
+                email_service_1.emailService.sendTenantWelcomeEmail(companyId, result.tenant, rawPassword).catch((err) => {
+                    console.error('[CreateOccupied Email Trigger] Error:', err);
+                });
+            }
+            return (0, apiResponse_1.sendSuccess)({ res, statusCode: 201, data: result });
         }
         catch (error) {
             next(error);

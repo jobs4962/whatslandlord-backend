@@ -12,6 +12,8 @@ const cloudinary_js_1 = __importDefault(require("../config/cloudinary.js"));
 const companyHelper_js_1 = require("../utils/companyHelper.js");
 const roleHelper_js_1 = require("../utils/roleHelper.js");
 const email_service_1 = require("../services/email.service");
+const restoreBinFilter_js_1 = require("../utils/restoreBinFilter.js");
+const permanentDeleteHelper_js_1 = require("../utils/permanentDeleteHelper.js");
 class TenantController {
     async getAll(req, res, next) {
         try {
@@ -19,7 +21,8 @@ class TenantController {
             if (!companyId && req.user?.roleName !== 'SuperAdmin' && req.user?.role !== 'SuperAdmin') {
                 return (0, apiResponse_js_1.sendSuccess)({ res, data: [] });
             }
-            const tenants = await database_js_1.default.tenant.findMany({
+            const softDeleted = await (0, restoreBinFilter_js_1.getSoftDeletedSets)(companyId);
+            const rawTenants = await database_js_1.default.tenant.findMany({
                 where: {
                     ...(companyId ? { companyId } : {}),
                     status: { not: 'Inactive' },
@@ -33,6 +36,39 @@ class TenantController {
                     screeningReports: true,
                     invoices: true,
                 },
+            });
+            const calcBalanceDue = (invs) => Number(invs
+                .reduce((sum, inv) => {
+                const st = String(inv?.status || '').toLowerCase().trim();
+                if (['paid', 'fully paid', 'fullypaid', 'cancelled', 'void', 'draft'].includes(st)) {
+                    return sum;
+                }
+                const bal = inv.balance !== null && inv.balance !== undefined
+                    ? Number(inv.balance)
+                    : Math.max(0, Number(inv.amount || 0) - Number(inv.paidAmount || 0));
+                return sum + Math.max(0, bal);
+            }, 0)
+                .toFixed(2));
+            const tenants = rawTenants
+                .filter((t) => !softDeleted.tenants.has(t.id))
+                .map((t) => {
+                const isUnitDeleted = t.unitId && softDeleted.units.has(t.unitId);
+                const filteredInvoices = (t.invoices || []).filter((inv) => {
+                    if (softDeleted.invoices.has(inv.id))
+                        return false;
+                    if (inv.propertyId && (softDeleted.properties.has(inv.propertyId) || softDeleted.inactiveProperties.has(inv.propertyId)))
+                        return false;
+                    if ((0, restoreBinFilter_js_1.isDeletedUnitRecord)(softDeleted, inv.propertyId, inv.unitNumber))
+                        return false;
+                    return true;
+                });
+                return {
+                    ...t,
+                    unitId: isUnitDeleted ? null : t.unitId,
+                    unit: isUnitDeleted ? null : t.unit,
+                    invoices: filteredInvoices,
+                    balanceDue: calcBalanceDue(filteredInvoices),
+                };
             });
             return (0, apiResponse_js_1.sendSuccess)({ res, data: tenants });
         }
@@ -194,9 +230,42 @@ class TenantController {
             });
             if (!tenant)
                 throw new appError_js_1.AppError('Tenant not found.', 404, 'NOT_FOUND');
+            const softDeleted = await (0, restoreBinFilter_js_1.getSoftDeletedSets)(companyId);
+            const isUnitDeleted = Boolean((tenant.unitId && softDeleted.units.has(tenant.unitId)) ||
+                (tenant.unit?.propertyId && (softDeleted.properties.has(tenant.unit.propertyId) || softDeleted.inactiveProperties.has(tenant.unit.propertyId))));
+            const filteredInvoices = (tenant.invoices || []).filter((inv) => {
+                if (softDeleted.invoices.has(inv.id))
+                    return false;
+                if (inv.propertyId && (softDeleted.properties.has(inv.propertyId) || softDeleted.inactiveProperties.has(inv.propertyId)))
+                    return false;
+                if ((0, restoreBinFilter_js_1.isDeletedUnitRecord)(softDeleted, inv.propertyId, inv.unitNumber))
+                    return false;
+                return true;
+            });
+            const filteredLeases = (tenant.leases || []).filter((l) => !(l.unitId && softDeleted.units.has(l.unitId)) &&
+                !(l.propertyId && (softDeleted.properties.has(l.propertyId) || softDeleted.inactiveProperties.has(l.propertyId))));
+            const balanceDue = Number(filteredInvoices
+                .reduce((sum, inv) => {
+                const st = String(inv?.status || '').toLowerCase().trim();
+                if (['paid', 'fully paid', 'fullypaid', 'cancelled', 'void', 'draft'].includes(st)) {
+                    return sum;
+                }
+                const bal = inv.balance !== null && inv.balance !== undefined
+                    ? Number(inv.balance)
+                    : Math.max(0, Number(inv.amount || 0) - Number(inv.paidAmount || 0));
+                return sum + Math.max(0, bal);
+            }, 0)
+                .toFixed(2));
             return (0, apiResponse_js_1.sendSuccess)({
                 res,
-                data: tenant,
+                data: {
+                    ...tenant,
+                    unitId: isUnitDeleted ? null : tenant.unitId,
+                    unit: isUnitDeleted ? null : tenant.unit,
+                    invoices: filteredInvoices,
+                    leases: filteredLeases,
+                    balanceDue,
+                },
             });
         }
         catch (error) {
@@ -323,60 +392,7 @@ class TenantController {
                 throw new appError_js_1.AppError('Tenant not found.', 404, 'NOT_FOUND');
             }
             await database_js_1.default.$transaction(async (tx) => {
-                // 1. Delete rent payments linked to tenant
-                await tx.rentPayment.deleteMany({
-                    where: { tenantId: id },
-                });
-                // 2. Delete invoices linked to tenant
-                await tx.invoice.deleteMany({
-                    where: { tenantId: id },
-                });
-                // 3. Delete leases linked to tenant (MoveIn, MoveOut, and LeaseRenewal have onDelete: Cascade with Lease)
-                await tx.lease.deleteMany({
-                    where: { tenantId: id },
-                });
-                // 4. Delete charges & deposits linked to tenant
-                await tx.charge.deleteMany({
-                    where: { tenantId: id },
-                });
-                await tx.deposit.deleteMany({
-                    where: { tenantId: id },
-                });
-                // 5. Delete payment plans, screening reports, insurance policies
-                await tx.paymentPlan.deleteMany({
-                    where: { tenantId: id },
-                });
-                await tx.screeningReport.deleteMany({
-                    where: { tenantId: id },
-                });
-                await tx.insurancePolicy.deleteMany({
-                    where: { tenantId: id },
-                });
-                await tx.tenantDocument.deleteMany({
-                    where: { tenantId: id },
-                });
-                await tx.serviceRequest.deleteMany({
-                    where: { tenantId: id },
-                });
-                // 6. Delete login user safely
-                if (tenant.email) {
-                    const normEmail = tenant.email.trim().toLowerCase();
-                    const users = await tx.user.findMany({ where: { email: normEmail }, select: { id: true } });
-                    const userIds = users.map(u => u.id);
-                    if (userIds.length > 0) {
-                        await tx.auditLog.updateMany({
-                            where: { userId: { in: userIds } },
-                            data: { userId: null }
-                        });
-                        await tx.user.deleteMany({
-                            where: { email: normEmail },
-                        });
-                    }
-                }
-                // 7. Finally, delete the Tenant itself
-                await tx.tenant.delete({
-                    where: { id },
-                });
+                await (0, permanentDeleteHelper_js_1.purgeTenantPermanently)(tx, id, tenant);
             });
             return (0, apiResponse_js_1.sendSuccess)({ res, data: { success: true } });
         }

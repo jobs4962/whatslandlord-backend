@@ -7,6 +7,7 @@ exports.serviceRequestController = void 0;
 const database_1 = __importDefault(require("../config/database"));
 const apiResponse_1 = require("../utils/apiResponse");
 const notification_helper_1 = require("../services/notification.helper");
+const restoreBinFilter_1 = require("../utils/restoreBinFilter");
 class ServiceRequestController {
     async getAll(req, res, next) {
         try {
@@ -14,9 +15,21 @@ class ServiceRequestController {
             if (!companyId) {
                 return (0, apiResponse_1.sendSuccess)({ res, data: [] });
             }
-            let requests = await database_1.default.serviceRequest.findMany({
+            const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(companyId);
+            const rawRequests = await database_1.default.serviceRequest.findMany({
                 where: { companyId },
                 orderBy: { createdAt: 'desc' },
+            });
+            const requests = rawRequests.filter((r) => {
+                if (softDeleted.serviceRequests.has(r.id))
+                    return false;
+                if (r.propertyId && (softDeleted.properties.has(r.propertyId) || softDeleted.inactiveProperties.has(r.propertyId)))
+                    return false;
+                if (r.tenantId && softDeleted.tenants.has(r.tenantId))
+                    return false;
+                if ((0, restoreBinFilter_1.isDeletedUnitRecord)(softDeleted, r.propertyId, r.unitNumber))
+                    return false;
+                return true;
             });
             const formatted = requests.map((r, index) => ({
                 ...r,

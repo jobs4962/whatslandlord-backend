@@ -12,6 +12,8 @@ exports.generateAutoInvoices = generateAutoInvoices;
 exports.generateAutoLateFees = generateAutoLateFees;
 const database_1 = __importDefault(require("../config/database"));
 const email_service_1 = require("./email.service");
+const restoreBinFilter_1 = require("../utils/restoreBinFilter");
+const invoiceReconciliation_service_1 = require("./invoiceReconciliation.service");
 // Helper function to get YYYY-MM-DD in America/New_York timezone
 function getNewYorkDateStr(input) {
     const d = input ? (input instanceof Date ? input : new Date(input)) : new Date();
@@ -74,6 +76,7 @@ function parseDateUTC(dateStr) {
 async function generateAutoInvoices() {
     try {
         const today = getNewYorkDate();
+        const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)();
         // Fetch active leases that have already started
         const activeLeases = await database_1.default.lease.findMany({
             where: {
@@ -96,6 +99,13 @@ async function generateAutoInvoices() {
         for (const lease of activeLeases) {
             if (!lease.tenantId || !lease.startDate)
                 continue;
+            if (softDeleted.leases.has(lease.id) ||
+                softDeleted.tenants.has(lease.tenantId) ||
+                (lease.unitId && softDeleted.units.has(lease.unitId)) ||
+                (lease.propertyId && (softDeleted.properties.has(lease.propertyId) || softDeleted.inactiveProperties.has(lease.propertyId))) ||
+                (lease.property?.ownerId && softDeleted.owners.has(lease.property.ownerId))) {
+                continue;
+            }
             const rawInvoiceStartStr = lease.tenant?.invoiceStartDate;
             const parsedInvoiceStart = rawInvoiceStartStr ? parseDateUTC(rawInvoiceStartStr) : null;
             const start = (parsedInvoiceStart && !isNaN(parsedInvoiceStart.getTime()))
@@ -180,6 +190,12 @@ async function generateAutoInvoices() {
                     });
                     existingYearMonths.add(billingYearMonth);
                     console.log(`[Auto-Billing (NY)] Created invoice for ${tenantName} for cycle date ${billingDateStr} (amount: $${invoiceAmount})`);
+                    if (lease.tenantId) {
+                        await (0, invoiceReconciliation_service_1.reconcileTenantInvoices)(lease.tenantId, database_1.default, {
+                            companyId: lease.companyId || null,
+                            skipIfNoPayments: true,
+                        });
+                    }
                     if (lease.companyId && createdInvoice.tenantId) {
                         email_service_1.emailService.sendInvoiceGeneratedEmail(lease.companyId, createdInvoice).catch((err) => {
                             console.error('[Auto-Billing Invoice Email Trigger] Error:', err);
