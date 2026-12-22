@@ -305,7 +305,7 @@ export async function reconcileTenantInvoices(
       ...(options?.companyId ? { companyId: options.companyId } : {}),
       status: { in: VALID_SETTLED_PAYMENT_STATUSES as any },
     },
-    orderBy: [{ dueDate: 'asc' }, { paidDate: 'asc' }, { createdAt: 'asc' }],
+    orderBy: [{ dueDate: 'asc' }, { paidDate: 'asc' }],
   });
 
   const payments = rawPayments.filter((p: any) => !softDeleted.payments.has(p.id));
