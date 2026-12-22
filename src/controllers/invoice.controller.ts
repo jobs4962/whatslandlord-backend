@@ -11,7 +11,6 @@ import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilt
 import {
   ensurePaymentAllocationsTable,
   deleteAllocationsForInvoice,
-  reconcileTenantInvoices,
 } from '../services/invoiceReconciliation.service';
 
 class InvoiceController {
@@ -211,15 +210,6 @@ class InvoiceController {
         },
       });
 
-      if (invoice.tenantId && invoice.tenantId !== 'default') {
-        await reconcileTenantInvoices(invoice.tenantId, prisma, {
-          companyId: invoice.companyId || companyId || null,
-          skipIfNoPayments: true,
-        });
-        const refreshed = await prisma.invoice.findUnique({ where: { id: invoice.id } }).catch(() => null);
-        if (refreshed) invoice = refreshed;
-      }
-
       if (companyId && invoice.tenantId && invoice.tenantId !== 'default' && invoice.status !== 'Draft') {
         emailService.sendInvoiceGeneratedEmail(companyId, invoice).catch((err) => {
           console.error('[Invoice Created Email Trigger] Error:', err);
@@ -264,19 +254,6 @@ class InvoiceController {
         },
       });
 
-      if (
-        invoice.tenantId &&
-        invoice.tenantId !== 'default' &&
-        (amount !== undefined || dueDate !== undefined || status === 'Void' || status === 'Cancelled')
-      ) {
-        await reconcileTenantInvoices(invoice.tenantId, prisma, {
-          companyId: invoice.companyId || companyId || null,
-          skipIfNoPayments: true,
-        });
-        const refreshed = await prisma.invoice.findUnique({ where: { id: invoice.id } }).catch(() => null);
-        if (refreshed) invoice = refreshed;
-      }
-
       if (companyId && invoice.tenantId && invoice.tenantId !== 'default' && status === 'Sent') {
         emailService.sendInvoiceGeneratedEmail(companyId, invoice).catch((err) => {
           console.error('[Invoice Update/Sent Email Trigger] Error:', err);
@@ -312,13 +289,6 @@ class InvoiceController {
       await ensurePaymentAllocationsTable();
       await deleteAllocationsForInvoice(prisma, id);
       await prisma.invoice.delete({ where: { id } });
-
-      if (existing?.tenantId && existing.tenantId !== 'default') {
-        await reconcileTenantInvoices(existing.tenantId, prisma, {
-          companyId: existing.companyId || companyId || null,
-          skipIfNoPayments: true,
-        });
-      }
 
       return sendSuccess({ res, data: { deleted: true } });
     } catch (error) {

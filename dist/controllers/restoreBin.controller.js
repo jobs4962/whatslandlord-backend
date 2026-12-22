@@ -11,7 +11,6 @@ const uuid_1 = require("uuid");
 const restoreBinFilter_1 = require("../utils/restoreBinFilter");
 const permanentDeleteHelper_1 = require("../utils/permanentDeleteHelper");
 const companyLimits_1 = require("../utils/companyLimits");
-const invoiceReconciliation_service_1 = require("../services/invoiceReconciliation.service");
 class RestoreBinController {
     // Ensure the table exists dynamically
     static tableEnsured = false;
@@ -555,14 +554,6 @@ class RestoreBinController {
                         where: { id: entityId },
                         data: { status: 'Terminated' },
                     }).catch(() => { });
-                }
-                else if (entityType === 'Invoice' || entityType === 'Payment' || entityType === 'RentPayment') {
-                    const affectedTenantId = parsedDataObj.tenantId || parsedDataObj.tenant?.id || parsedDataObj.rawPayment?.tenantId || null;
-                    if (affectedTenantId && affectedTenantId !== 'default') {
-                        await (0, invoiceReconciliation_service_1.reconcileTenantInvoices)(String(affectedTenantId), database_1.default, {
-                            companyId: companyId || parsedDataObj.companyId || null,
-                        });
-                    }
                 }
             }
             catch (e) {
@@ -1457,19 +1448,8 @@ class RestoreBinController {
                     }
                 }, { maxWait: 10000, timeout: 30000 });
             }
-            await (0, invoiceReconciliation_service_1.ensurePaymentAllocationsTable)();
             // Remove from restore_bin
             await database_1.default.$executeRawUnsafe(`DELETE FROM restore_bin WHERE id = ? OR entityId = ?`, id, entityId);
-            const normalizedType = String(entityType || '').toLowerCase();
-            if (normalizedType === 'invoice' || normalizedType === 'payment' || normalizedType === 'rentpayment') {
-                const affectedTenantId = entityData?.tenantId || entityData?.tenant?.id || entityData?.rawPayment?.tenantId || null;
-                if (affectedTenantId && affectedTenantId !== 'default') {
-                    await (0, invoiceReconciliation_service_1.reconcileTenantInvoices)(String(affectedTenantId), database_1.default, {
-                        companyId: item.companyId || companyId || entityData?.companyId || null,
-                        skipIfNoPayments: normalizedType === 'invoice',
-                    });
-                }
-            }
             return (0, apiResponse_1.sendSuccess)({
                 res,
                 message: 'Item restored successfully',

@@ -13,7 +13,6 @@ exports.generateAutoLateFees = generateAutoLateFees;
 const database_1 = __importDefault(require("../config/database"));
 const email_service_1 = require("./email.service");
 const restoreBinFilter_1 = require("../utils/restoreBinFilter");
-const invoiceReconciliation_service_1 = require("./invoiceReconciliation.service");
 // Helper function to get YYYY-MM-DD in America/New_York timezone
 function getNewYorkDateStr(input) {
     const d = input ? (input instanceof Date ? input : new Date(input)) : new Date();
@@ -190,12 +189,6 @@ async function generateAutoInvoices() {
                     });
                     existingYearMonths.add(billingYearMonth);
                     console.log(`[Auto-Billing (NY)] Created invoice for ${tenantName} for cycle date ${billingDateStr} (amount: $${invoiceAmount})`);
-                    if (lease.tenantId) {
-                        await (0, invoiceReconciliation_service_1.reconcileTenantInvoices)(lease.tenantId, database_1.default, {
-                            companyId: lease.companyId || null,
-                            skipIfNoPayments: true,
-                        });
-                    }
                     if (lease.companyId && createdInvoice.tenantId) {
                         email_service_1.emailService.sendInvoiceGeneratedEmail(lease.companyId, createdInvoice).catch((err) => {
                             console.error('[Auto-Billing Invoice Email Trigger] Error:', err);

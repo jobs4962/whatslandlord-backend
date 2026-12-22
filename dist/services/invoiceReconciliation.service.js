@@ -8,13 +8,12 @@ exports.getAllocationsForPayments = getAllocationsForPayments;
 exports.savePaymentAllocations = savePaymentAllocations;
 exports.deleteAllocationsForPayment = deleteAllocationsForPayment;
 exports.deleteAllocationsForInvoice = deleteAllocationsForInvoice;
-exports.syncEditedPaymentAllocations = syncEditedPaymentAllocations;
 exports.buildResolvedAllocations = buildResolvedAllocations;
-exports.reconcileTenantInvoices = reconcileTenantInvoices;
-exports.reconcileAllTenantsWithPayments = reconcileAllTenantsWithPayments;
+exports.applyAllocationsToSelectedInvoicesOnly = applyAllocationsToSelectedInvoicesOnly;
+exports.revertExplicitAllocationsForPayment = revertExplicitAllocationsForPayment;
+exports.applyUnlinkedSinglePaymentToInvoices = applyUnlinkedSinglePaymentToInvoices;
 const uuid_1 = require("uuid");
 const database_1 = __importDefault(require("../config/database"));
-const restoreBinFilter_1 = require("../utils/restoreBinFilter");
 const VALID_SETTLED_PAYMENT_STATUSES = ['Paid', 'PartiallyPaid'];
 const IGNORED_INVOICE_STATUSES = ['Void', 'Cancelled'];
 const roundCurrency = (val) => Math.round((Number(val) || 0) * 100) / 100;
@@ -138,44 +137,7 @@ async function deleteAllocationsForInvoice(client, invoiceId) {
     }
 }
 /**
- * Re-adjusts existing explicit allocations for a payment when its amount is edited without explicit new splits.
- */
-async function syncEditedPaymentAllocations(client, paymentId, tenantId, companyId, newPaymentAmount, explicitAllocations) {
-    const existingMap = await getAllocationsForPayments([paymentId], client);
-    const existing = existingMap.get(paymentId) || [];
-    if (Array.isArray(explicitAllocations) && explicitAllocations.length > 0) {
-        const resolved = await buildResolvedAllocations(client, tenantId, companyId, newPaymentAmount, explicitAllocations);
-        await savePaymentAllocations(client, paymentId, tenantId, companyId, resolved);
-        return;
-    }
-    if (existing.length === 0)
-        return;
-    const targetInvoices = await client.invoice.findMany({
-        where: {
-            id: { in: existing.map((a) => a.invoiceId) },
-            tenantId,
-            status: { notIn: IGNORED_INVOICE_STATUSES },
-        },
-        orderBy: [{ dueDate: 'asc' }, { createdAt: 'asc' }],
-    });
-    if (targetInvoices.length === 0)
-        return;
-    let remaining = roundCurrency(Math.max(0, newPaymentAmount));
-    const nextAllocs = [];
-    for (const inv of targetInvoices) {
-        if (remaining <= 0.005)
-            break;
-        const invMax = roundCurrency(Math.max(0, Number(inv.amount || 0)));
-        const apply = roundCurrency(Math.min(remaining, invMax));
-        if (apply > 0) {
-            nextAllocs.push({ invoiceId: inv.id, allocatedAmount: apply });
-            remaining = roundCurrency(remaining - apply);
-        }
-    }
-    await savePaymentAllocations(client, paymentId, tenantId, companyId, nextAllocs);
-}
-/**
- * Validates and splits a payment amount across selected invoices in chronological dueDate order
+ * Validates and splits a payment amount across ONLY the selected invoices
  * (respecting explicit per-invoice amounts when provided).
  */
 async function buildResolvedAllocations(client, tenantId, companyId, paymentAmount, requested) {
@@ -209,7 +171,9 @@ async function buildResolvedAllocations(client, tenantId, companyId, paymentAmou
         const invBal = inv.balance !== undefined && inv.balance !== null
             ? roundCurrency(Math.max(0, Number(inv.balance)))
             : roundCurrency(Math.max(0, invAmount - invPaid));
-        const cap = invBal > 0 ? invBal : invAmount;
+        const cap = invBal > 0 ? invBal : Math.max(0, invAmount - invPaid);
+        if (cap <= 0.005)
+            continue;
         const desired = amountByRequestedId.get(inv.id);
         const alloc = desired !== undefined ? Math.min(desired, cap, remaining) : Math.min(cap, remaining);
         const roundedAlloc = roundCurrency(alloc);
@@ -221,171 +185,36 @@ async function buildResolvedAllocations(client, tenantId, companyId, paymentAmou
     return resolved;
 }
 /**
- * Reconciles all active invoices for a tenant cleanly:
- * 1) Explicit allocations from payment_allocations first
- * 2) Unallocated settled payments matched to same billing month (YYYY-MM)
- * 3) Any leftover settled payment credit applied FIFO (dueDate ASC)
+ * Applies explicit allocations ONLY to the selected invoices without touching any other tenant invoices.
  */
-async function reconcileTenantInvoices(tenantId, client = database_1.default, options) {
-    if (!tenantId || tenantId === 'default')
+async function applyAllocationsToSelectedInvoicesOnly(client, paymentId, tenantId, companyId, resolvedAllocations, paymentStatus = 'Paid') {
+    if (!resolvedAllocations || resolvedAllocations.length === 0)
         return;
-    const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(options?.companyId || undefined);
-    const rawInvoices = await client.invoice.findMany({
-        where: {
-            tenantId,
-            ...(options?.companyId ? { companyId: options.companyId } : {}),
-            status: { notIn: IGNORED_INVOICE_STATUSES },
-        },
-        orderBy: [{ dueDate: 'asc' }, { createdAt: 'asc' }],
-    });
-    const invoices = rawInvoices.filter((inv) => !softDeleted.invoices.has(inv.id));
-    if (invoices.length === 0)
-        return;
-    const rawPayments = await client.rentPayment.findMany({
-        where: {
-            tenantId,
-            ...(options?.companyId ? { companyId: options.companyId } : {}),
-            status: { in: VALID_SETTLED_PAYMENT_STATUSES },
-        },
-        orderBy: [{ dueDate: 'asc' }, { paidDate: 'asc' }],
-    });
-    const payments = rawPayments.filter((p) => !softDeleted.payments.has(p.id));
-    if (options?.skipIfNoPayments && payments.length === 0) {
+    await savePaymentAllocations(client, paymentId, tenantId, companyId, resolvedAllocations);
+    if (!VALID_SETTLED_PAYMENT_STATUSES.includes(paymentStatus)) {
         return;
     }
-    const invoiceById = new Map(invoices.map((inv) => [inv.id, inv]));
-    const paidByInvoice = new Map();
-    for (const inv of invoices) {
-        paidByInvoice.set(inv.id, 0);
-    }
-    const allocationsMap = await getAllocationsForPayments(payments.map((p) => p.id), client);
-    const paymentRemaining = new Map();
-    const allocatedPaymentIds = new Set();
-    for (const p of payments) {
-        const pAmount = roundCurrency(Math.max(0, Number(p.amount || 0)));
-        paymentRemaining.set(p.id, pAmount);
-    }
-    // Pass 1: Explicit invoice allocations from payment_allocations
-    for (const p of payments) {
-        const allocs = (allocationsMap.get(p.id) || []).filter((a) => invoiceById.has(a.invoiceId));
-        if (allocs.length === 0)
+    for (const alloc of resolvedAllocations) {
+        const inv = await client.invoice.findUnique({ where: { id: alloc.invoiceId } });
+        if (!inv)
             continue;
-        allocatedPaymentIds.add(p.id);
-        // Order allocations by target invoice dueDate ascending so trimming on smaller edits is deterministic
-        const sortedAllocs = [...allocs].sort((a, b) => {
-            const invA = invoiceById.get(a.invoiceId);
-            const invB = invoiceById.get(b.invoiceId);
-            return String(invA?.dueDate || '').localeCompare(String(invB?.dueDate || ''));
-        });
-        let remPay = paymentRemaining.get(p.id) || 0;
-        for (const alloc of sortedAllocs) {
-            if (remPay <= 0.005)
-                break;
-            const inv = invoiceById.get(alloc.invoiceId);
-            if (!inv)
-                continue;
-            const invAmount = roundCurrency(Math.max(0, Number(inv.amount || 0)));
-            const alreadyPaid = paidByInvoice.get(inv.id) || 0;
-            const room = roundCurrency(Math.max(0, invAmount - alreadyPaid));
-            if (room <= 0.005)
-                continue;
-            const desired = roundCurrency(Math.max(0, Number(alloc.allocatedAmount || 0)));
-            const apply = roundCurrency(Math.min(desired, room, remPay));
-            if (apply > 0) {
-                paidByInvoice.set(inv.id, roundCurrency(alreadyPaid + apply));
-                remPay = roundCurrency(remPay - apply);
-            }
-        }
-        paymentRemaining.set(p.id, remPay);
-    }
-    // Pass 2: Same billing month (YYYY-MM) match for legacy / unallocated payments
-    for (const p of payments) {
-        if (allocatedPaymentIds.has(p.id))
-            continue;
-        let remPay = paymentRemaining.get(p.id) || 0;
-        if (remPay <= 0.005)
-            continue;
-        const payMonth = getYearMonth(p.dueDate) || getYearMonth(p.paidDate);
-        if (!payMonth)
-            continue;
-        for (const inv of invoices) {
-            if (remPay <= 0.005)
-                break;
-            if (getYearMonth(inv.dueDate) !== payMonth)
-                continue;
-            const invAmount = roundCurrency(Math.max(0, Number(inv.amount || 0)));
-            const alreadyPaid = paidByInvoice.get(inv.id) || 0;
-            const room = roundCurrency(Math.max(0, invAmount - alreadyPaid));
-            if (room <= 0.005)
-                continue;
-            const apply = roundCurrency(Math.min(remPay, room));
-            if (apply > 0) {
-                paidByInvoice.set(inv.id, roundCurrency(alreadyPaid + apply));
-                remPay = roundCurrency(remPay - apply);
-            }
-        }
-        paymentRemaining.set(p.id, remPay);
-    }
-    // Pass 3: FIFO fallback (oldest dueDate first) for any remaining unallocated payment credit
-    for (const p of payments) {
-        if (allocatedPaymentIds.has(p.id))
-            continue;
-        let remPay = paymentRemaining.get(p.id) || 0;
-        if (remPay <= 0.005)
-            continue;
-        for (const inv of invoices) {
-            if (remPay <= 0.005)
-                break;
-            const invAmount = roundCurrency(Math.max(0, Number(inv.amount || 0)));
-            const alreadyPaid = paidByInvoice.get(inv.id) || 0;
-            const room = roundCurrency(Math.max(0, invAmount - alreadyPaid));
-            if (room <= 0.005)
-                continue;
-            const apply = roundCurrency(Math.min(remPay, room));
-            if (apply > 0) {
-                paidByInvoice.set(inv.id, roundCurrency(alreadyPaid + apply));
-                remPay = roundCurrency(remPay - apply);
-            }
-        }
-        paymentRemaining.set(p.id, remPay);
-    }
-    // Persist updated paidAmount, balance, and status for invoices whose figures changed
-    const todayStr = getNyTodayDateStr();
-    for (const inv of invoices) {
         const invAmount = roundCurrency(Math.max(0, Number(inv.amount || 0)));
-        let nextPaid = roundCurrency(Math.min(invAmount, Math.max(0, paidByInvoice.get(inv.id) || 0)));
-        let nextBalance = roundCurrency(Math.max(0, invAmount - nextPaid));
-        let nextStatus = inv.status || 'Sent';
-        if (nextBalance <= 0.005) {
-            nextPaid = invAmount;
-            nextBalance = 0;
-            nextStatus = 'Paid';
-        }
-        else if (nextPaid > 0.005) {
-            nextStatus = 'Partially Paid';
-        }
-        else {
-            const dueStr = String(inv.dueDate || '').split('T')[0];
-            if (inv.status === 'Draft') {
-                nextStatus = 'Draft';
-            }
-            else if (dueStr && dueStr < todayStr) {
-                nextStatus = 'Overdue';
-            }
-            else {
-                nextStatus = 'Sent';
-            }
-        }
-        const prevPaid = roundCurrency(Number(inv.paidAmount || 0));
-        const prevBal = inv.balance !== undefined && inv.balance !== null ? roundCurrency(Number(inv.balance)) : -1;
-        if (Math.abs(prevPaid - nextPaid) > 0.005 ||
-            Math.abs(prevBal - nextBalance) > 0.005 ||
+        const curPaid = roundCurrency(Math.max(0, Number(inv.paidAmount || 0)));
+        const curBal = inv.balance !== undefined && inv.balance !== null
+            ? roundCurrency(Math.max(0, Number(inv.balance)))
+            : roundCurrency(Math.max(0, invAmount - curPaid));
+        const applyAmt = roundCurrency(Math.min(alloc.allocatedAmount, Math.max(0, invAmount - curPaid)));
+        const nextPaid = roundCurrency(Math.min(invAmount, curPaid + applyAmt));
+        const nextBal = roundCurrency(Math.max(0, invAmount - nextPaid));
+        const nextStatus = nextBal <= 0.005 ? 'Paid' : nextPaid > 0.005 ? 'Partially Paid' : inv.status;
+        if (Math.abs(curPaid - nextPaid) > 0.005 ||
+            Math.abs(curBal - nextBal) > 0.005 ||
             inv.status !== nextStatus) {
             await client.invoice.update({
                 where: { id: inv.id },
                 data: {
                     paidAmount: nextPaid,
-                    balance: nextBalance,
+                    balance: nextBal,
                     status: nextStatus,
                 },
             });
@@ -393,30 +222,95 @@ async function reconcileTenantInvoices(tenantId, client = database_1.default, op
     }
 }
 /**
- * Background startup/company reconciliation to heal any pre-existing unsynced tenant balances.
+ * Reverts ONLY the invoices linked to a specific payment in payment_allocations.
+ * Returns true if explicit allocations existed and were reverted; false if legacy unallocated payment.
  */
-async function reconcileAllTenantsWithPayments(companyId) {
-    await ensurePaymentAllocationsTable();
-    const paymentTenants = await database_1.default.rentPayment.findMany({
-        where: {
-            tenantId: { not: null },
-            status: { in: VALID_SETTLED_PAYMENT_STATUSES },
-            ...(companyId ? { companyId } : {}),
-        },
-        select: { tenantId: true, companyId: true },
-        distinct: ['tenantId'],
-    });
-    let reconciledCount = 0;
-    for (const row of paymentTenants) {
-        if (!row.tenantId)
+async function revertExplicitAllocationsForPayment(client, paymentId) {
+    const allocMap = await getAllocationsForPayments([paymentId], client);
+    const existing = allocMap.get(paymentId) || [];
+    if (existing.length === 0)
+        return [];
+    const todayStr = getNyTodayDateStr();
+    for (const alloc of existing) {
+        const inv = await client.invoice.findUnique({ where: { id: alloc.invoiceId } }).catch(() => null);
+        if (!inv)
             continue;
-        await reconcileTenantInvoices(row.tenantId, database_1.default, {
-            companyId: row.companyId || companyId || null,
-            skipIfNoPayments: true,
-        }).catch((err) => {
-            console.warn(`[ReconcileStartup] Failed for tenant ${row.tenantId}:`, err?.message || err);
+        const invAmount = roundCurrency(Math.max(0, Number(inv.amount || 0)));
+        const curPaid = roundCurrency(Math.max(0, Number(inv.paidAmount || 0)));
+        const nextPaid = roundCurrency(Math.max(0, curPaid - alloc.allocatedAmount));
+        const nextBal = roundCurrency(Math.min(invAmount, Math.max(0, invAmount - nextPaid)));
+        let nextStatus = inv.status || 'Sent';
+        if (nextBal <= 0.005) {
+            nextStatus = 'Paid';
+        }
+        else if (nextPaid > 0.005) {
+            nextStatus = 'Partially Paid';
+        }
+        else {
+            const dueStr = String(inv.dueDate || '').split('T')[0];
+            if (inv.status === 'Draft')
+                nextStatus = 'Draft';
+            else if (dueStr && dueStr < todayStr)
+                nextStatus = 'Overdue';
+            else
+                nextStatus = 'Sent';
+        }
+        await client.invoice.update({
+            where: { id: inv.id },
+            data: {
+                paidAmount: nextPaid,
+                balance: nextBal,
+                status: nextStatus,
+            },
         });
-        reconciledCount++;
     }
-    return reconciledCount;
+    await deleteAllocationsForPayment(client, paymentId);
+    return existing;
+}
+/**
+ * Fallback ONLY for payments that did not specify any invoiceId / invoiceIds
+ * (e.g. online Tenant Portal payments): applies ONLY this single payment amount
+ * to unpaid invoices (same billing month first, then oldest dueDate) without touching old payments.
+ */
+async function applyUnlinkedSinglePaymentToInvoices(client, tenantId, paymentId, companyId, paymentAmount, paymentDueOrPaidDate, paymentStatus = 'Paid') {
+    if (!tenantId || !VALID_SETTLED_PAYMENT_STATUSES.includes(paymentStatus))
+        return;
+    const unpaidInvoices = await client.invoice.findMany({
+        where: {
+            tenantId,
+            ...(companyId ? { companyId } : {}),
+            status: { in: ['Sent', 'Overdue', 'Partially Paid', 'Unpaid', 'Draft'] },
+        },
+        orderBy: [{ dueDate: 'asc' }, { createdAt: 'asc' }],
+    });
+    if (unpaidInvoices.length === 0)
+        return;
+    const payMonth = getYearMonth(paymentDueOrPaidDate);
+    const ordered = payMonth
+        ? [
+            ...unpaidInvoices.filter((inv) => getYearMonth(inv.dueDate) === payMonth),
+            ...unpaidInvoices.filter((inv) => getYearMonth(inv.dueDate) !== payMonth),
+        ]
+        : unpaidInvoices;
+    let remaining = roundCurrency(Math.max(0, paymentAmount));
+    const createdAllocs = [];
+    for (const inv of ordered) {
+        if (remaining <= 0.005)
+            break;
+        const invAmount = roundCurrency(Math.max(0, Number(inv.amount || 0)));
+        const curPaid = roundCurrency(Math.max(0, Number(inv.paidAmount || 0)));
+        const curBal = inv.balance !== undefined && inv.balance !== null
+            ? roundCurrency(Math.max(0, Number(inv.balance)))
+            : roundCurrency(Math.max(0, invAmount - curPaid));
+        if (curBal <= 0.005)
+            continue;
+        const apply = roundCurrency(Math.min(remaining, curBal));
+        if (apply <= 0)
+            continue;
+        createdAllocs.push({ invoiceId: inv.id, allocatedAmount: apply });
+        remaining = roundCurrency(remaining - apply);
+    }
+    if (createdAllocs.length > 0) {
+        await applyAllocationsToSelectedInvoicesOnly(client, paymentId, tenantId, companyId, createdAllocs, paymentStatus);
+    }
 }

@@ -13,7 +13,6 @@ import {
   purgeUnitPermanently,
 } from '../utils/permanentDeleteHelper';
 import { assertPropertyLimit, assertUnitLimit } from '../utils/companyLimits';
-import { ensurePaymentAllocationsTable, reconcileTenantInvoices } from '../services/invoiceReconciliation.service';
 
 export class RestoreBinController {
   // Ensure the table exists dynamically
@@ -615,13 +614,6 @@ export class RestoreBinController {
             where: { id: entityId },
             data: { status: 'Terminated' as any },
           }).catch(() => {});
-        } else if (entityType === 'Invoice' || entityType === 'Payment' || entityType === 'RentPayment') {
-          const affectedTenantId = parsedDataObj.tenantId || parsedDataObj.tenant?.id || parsedDataObj.rawPayment?.tenantId || null;
-          if (affectedTenantId && affectedTenantId !== 'default') {
-            await reconcileTenantInvoices(String(affectedTenantId), prisma, {
-              companyId: companyId || parsedDataObj.companyId || null,
-            });
-          }
         }
       } catch (e) {
         console.warn('Soft-delete status update on source entity ignored:', e);
@@ -1586,20 +1578,8 @@ export class RestoreBinController {
         }, { maxWait: 10000, timeout: 30000 });
       }
 
-      await ensurePaymentAllocationsTable();
       // Remove from restore_bin
       await prisma.$executeRawUnsafe(`DELETE FROM restore_bin WHERE id = ? OR entityId = ?`, id, entityId);
-
-      const normalizedType = String(entityType || '').toLowerCase();
-      if (normalizedType === 'invoice' || normalizedType === 'payment' || normalizedType === 'rentpayment') {
-        const affectedTenantId = entityData?.tenantId || entityData?.tenant?.id || entityData?.rawPayment?.tenantId || null;
-        if (affectedTenantId && affectedTenantId !== 'default') {
-          await reconcileTenantInvoices(String(affectedTenantId), prisma, {
-            companyId: item.companyId || companyId || entityData?.companyId || null,
-            skipIfNoPayments: normalizedType === 'invoice',
-          });
-        }
-      }
 
       return sendSuccess({
         res,

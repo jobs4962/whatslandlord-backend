@@ -10,10 +10,9 @@ import {
   ensurePaymentAllocationsTable,
   getAllocationsForPayments,
   buildResolvedAllocations,
-  savePaymentAllocations,
-  syncEditedPaymentAllocations,
-  deleteAllocationsForPayment,
-  reconcileTenantInvoices,
+  applyAllocationsToSelectedInvoicesOnly,
+  revertExplicitAllocationsForPayment,
+  applyUnlinkedSinglePaymentToInvoices,
   InvoiceAllocationInput,
 } from './invoiceReconciliation.service';
 
@@ -952,19 +951,26 @@ export class PaymentService {
           requestedAllocations
         );
         if (resolvedAllocations.length > 0) {
-          await savePaymentAllocations(
+          await applyAllocationsToSelectedInvoicesOnly(
             tx,
             payment.id,
             tenantId,
             payment.companyId || data.companyId || null,
-            resolvedAllocations
+            resolvedAllocations,
+            normalizedStatus
           );
         }
+      } else {
+        await applyUnlinkedSinglePaymentToInvoices(
+          tx,
+          tenantId,
+          payment.id,
+          payment.companyId || data.companyId || null,
+          Number(data.amount),
+          data.dueDate || data.paidDate || null,
+          normalizedStatus
+        );
       }
-
-      await reconcileTenantInvoices(tenantId, tx, {
-        companyId: payment.companyId || data.companyId || null,
-      });
 
       // Update Checking Account (Asset)
       const checkingAccount = await tx.coAAccount.findFirst({
@@ -1108,17 +1114,57 @@ export class PaymentService {
             ? [{ invoiceId: String(data.invoiceId) }]
             : undefined;
 
-        await syncEditedPaymentAllocations(
-          tx,
-          id,
-          existingPayment.tenantId,
-          companyId || existingPayment.companyId || null,
-          Number(updatedPayment.amount),
-          explicitAllocs
-        );
-        await reconcileTenantInvoices(existingPayment.tenantId, tx, {
-          companyId: companyId || existingPayment.companyId || null,
-        });
+        const reverted = await revertExplicitAllocationsForPayment(tx, id);
+        const targetInputs: InvoiceAllocationInput[] =
+          explicitAllocs && explicitAllocs.length > 0
+            ? explicitAllocs
+            : reverted.map((r) => ({ invoiceId: r.invoiceId }));
+
+        if (targetInputs.length > 0) {
+          const resolved = await buildResolvedAllocations(
+            tx,
+            existingPayment.tenantId,
+            companyId || existingPayment.companyId || null,
+            Number(updatedPayment.amount),
+            targetInputs
+          );
+          await applyAllocationsToSelectedInvoicesOnly(
+            tx,
+            id,
+            existingPayment.tenantId,
+            companyId || existingPayment.companyId || null,
+            resolved,
+            String(updatedPayment.status || 'Paid')
+          );
+        } else if (data.amount !== undefined && Number(data.amount) !== existingPayment.amount) {
+          // Legacy unallocated payment edit: adjust only the single matched invoice by delta
+          const diff = Number(data.amount) - existingPayment.amount;
+          const payMonth = existingPayment.dueDate
+            ? new Date(existingPayment.dueDate).toISOString().slice(0, 7)
+            : existingPayment.paidDate
+            ? new Date(existingPayment.paidDate).toISOString().slice(0, 7)
+            : '';
+          const tenantInvoices = await tx.invoice.findMany({
+            where: { tenantId: existingPayment.tenantId },
+            orderBy: { createdAt: 'desc' },
+          });
+          const linkedInvoice =
+            (payMonth && tenantInvoices.find((inv: any) => String(inv.dueDate || '').slice(0, 7) === payMonth)) ||
+            tenantInvoices[0];
+          if (linkedInvoice) {
+            const newPaidAmount = Math.max(0, (linkedInvoice.paidAmount || 0) + diff);
+            const newBalance = Math.max(0, linkedInvoice.amount - newPaidAmount);
+            const newStatus = newBalance <= 0 ? 'Paid' : newPaidAmount > 0 ? 'Partially Paid' : 'Overdue';
+            await tx.invoice.update({
+              where: { id: linkedInvoice.id },
+              data: {
+                paidAmount: newPaidAmount,
+                balance: newBalance,
+                status: newStatus,
+              },
+            });
+          }
+        }
       }
 
       return updatedPayment;
@@ -1169,16 +1215,54 @@ export class PaymentService {
         });
       }
 
-      await deleteAllocationsForPayment(tx, payment.id);
+      const revertedExplicit = await revertExplicitAllocationsForPayment(tx, payment.id);
+
+      // Legacy fallback if this payment was created without explicit invoice allocations
+      if (revertedExplicit.length === 0 && payment.tenantId) {
+        const payMonth = payment.dueDate
+          ? getNewYorkDateStr(payment.dueDate).slice(0, 7)
+          : payment.paidDate
+          ? getNewYorkDateStr(payment.paidDate).slice(0, 7)
+          : '';
+        const rawTenantInvoices = await tx.invoice.findMany({
+          where: { tenantId: payment.tenantId },
+          orderBy: { dueDate: 'desc' },
+        });
+        const tenantInvoices = payMonth
+          ? [
+              ...rawTenantInvoices.filter((inv: any) => String(inv.dueDate || '').slice(0, 7) === payMonth),
+              ...rawTenantInvoices.filter((inv: any) => String(inv.dueDate || '').slice(0, 7) !== payMonth),
+            ]
+          : rawTenantInvoices;
+
+        let amountToRevert = Math.max(0, Number(payment.amount || 0));
+        for (const invoice of tenantInvoices) {
+          if (amountToRevert <= 0) break;
+          const currentPaid = Math.max(0, Number(invoice.paidAmount || 0));
+          const invAmount = Math.max(0, Number(invoice.amount || 0));
+          const currentBal = Math.max(0, Number(invoice.balance ?? Math.max(0, invAmount - currentPaid)));
+          if (currentPaid > 0) {
+            const revertFromInvoice = Math.min(amountToRevert, currentPaid);
+            const newPaidAmount = Math.max(0, Math.round((currentPaid - revertFromInvoice) * 100) / 100);
+            const newBalance = Math.min(invAmount, Math.max(0, Math.round((currentBal + revertFromInvoice) * 100) / 100));
+            const newStatus = newPaidAmount <= 0 ? 'Overdue' : 'Partially Paid';
+
+            await tx.invoice.update({
+              where: { id: invoice.id },
+              data: {
+                paidAmount: newPaidAmount,
+                balance: newBalance,
+                status: newStatus,
+              },
+            });
+            amountToRevert = Math.max(0, Math.round((amountToRevert - revertFromInvoice) * 100) / 100);
+          }
+        }
+      }
+
       await tx.rentPayment.delete({
         where: { id: payment.id },
       });
-
-      if (payment.tenantId) {
-        await reconcileTenantInvoices(payment.tenantId, tx, {
-          companyId: companyId || payment.companyId || null,
-        });
-      }
 
       return { message: 'Payment deleted successfully.' };
     }, {

@@ -220,9 +220,6 @@ database_1.default.$connect()
     logger_1.logger.info('🔌 MySQL Database connected successfully via Prisma Client!');
     await bootstrapDb();
     await (0, companyHelper_js_1.autoHealMissingCompanyIds)();
-    (0, invoiceReconciliation_service_1.reconcileAllTenantsWithPayments)()
-        .then((count) => logger_1.logger.info(`✅ Reconciled invoices & payments for ${count} tenants.`))
-        .catch((e) => logger_1.logger.warn(`⚠️ Startup invoice reconciliation warning: ${e?.message || e}`));
     // Background auto-billing scheduled via daily cron (America/New_York)
     // Schedule daily cron job at 00:05 AM US Eastern Time (America/New_York)
     node_cron_1.default.schedule('5 0 * * *', () => {

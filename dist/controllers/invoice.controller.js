@@ -199,15 +199,6 @@ class InvoiceController {
                     companyId,
                 },
             });
-            if (invoice.tenantId && invoice.tenantId !== 'default') {
-                await (0, invoiceReconciliation_service_1.reconcileTenantInvoices)(invoice.tenantId, database_1.default, {
-                    companyId: invoice.companyId || companyId || null,
-                    skipIfNoPayments: true,
-                });
-                const refreshed = await database_1.default.invoice.findUnique({ where: { id: invoice.id } }).catch(() => null);
-                if (refreshed)
-                    invoice = refreshed;
-            }
             if (companyId && invoice.tenantId && invoice.tenantId !== 'default' && invoice.status !== 'Draft') {
                 email_service_1.emailService.sendInvoiceGeneratedEmail(companyId, invoice).catch((err) => {
                     console.error('[Invoice Created Email Trigger] Error:', err);
@@ -249,17 +240,6 @@ class InvoiceController {
                     }),
                 },
             });
-            if (invoice.tenantId &&
-                invoice.tenantId !== 'default' &&
-                (amount !== undefined || dueDate !== undefined || status === 'Void' || status === 'Cancelled')) {
-                await (0, invoiceReconciliation_service_1.reconcileTenantInvoices)(invoice.tenantId, database_1.default, {
-                    companyId: invoice.companyId || companyId || null,
-                    skipIfNoPayments: true,
-                });
-                const refreshed = await database_1.default.invoice.findUnique({ where: { id: invoice.id } }).catch(() => null);
-                if (refreshed)
-                    invoice = refreshed;
-            }
             if (companyId && invoice.tenantId && invoice.tenantId !== 'default' && status === 'Sent') {
                 email_service_1.emailService.sendInvoiceGeneratedEmail(companyId, invoice).catch((err) => {
                     console.error('[Invoice Update/Sent Email Trigger] Error:', err);
@@ -297,12 +277,6 @@ class InvoiceController {
             await (0, invoiceReconciliation_service_1.ensurePaymentAllocationsTable)();
             await (0, invoiceReconciliation_service_1.deleteAllocationsForInvoice)(database_1.default, id);
             await database_1.default.invoice.delete({ where: { id } });
-            if (existing?.tenantId && existing.tenantId !== 'default') {
-                await (0, invoiceReconciliation_service_1.reconcileTenantInvoices)(existing.tenantId, database_1.default, {
-                    companyId: existing.companyId || companyId || null,
-                    skipIfNoPayments: true,
-                });
-            }
             return (0, apiResponse_1.sendSuccess)({ res, data: { deleted: true } });
         }
         catch (error) {

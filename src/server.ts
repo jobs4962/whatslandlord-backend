@@ -10,7 +10,7 @@ import cron from 'node-cron';
 import { autoHealMissingCompanyIds } from './utils/companyHelper.js';
 import { generateAutoInvoices, generateAutoLateFees } from './services/billingAutomation.service';
 import { processTier4SaaSBilling } from './services/tier4Billing.service';
-import { ensurePaymentAllocationsTable, reconcileAllTenantsWithPayments } from './services/invoiceReconciliation.service';
+import { ensurePaymentAllocationsTable } from './services/invoiceReconciliation.service';
 
 async function bootstrapDb() {
   try {
@@ -232,10 +232,6 @@ prisma.$connect()
     logger.info('🔌 MySQL Database connected successfully via Prisma Client!');
     await bootstrapDb();
     await autoHealMissingCompanyIds();
-
-    reconcileAllTenantsWithPayments()
-      .then((count) => logger.info(`✅ Reconciled invoices & payments for ${count} tenants.`))
-      .catch((e) => logger.warn(`⚠️ Startup invoice reconciliation warning: ${e?.message || e}`));
 
     // Background auto-billing scheduled via daily cron (America/New_York)
 
