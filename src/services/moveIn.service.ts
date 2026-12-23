@@ -244,7 +244,9 @@ export class MoveInService {
       console.warn('Inspection skipped by manager, completing Move In process directly.');
     }
 
-    const result = await prisma.$transaction(async (tx) => {
+    const validUserId = await getValidUserId(userId);
+
+    const { result, notificationPayload } = await prisma.$transaction(async (tx) => {
       // 1. Update MoveIn status
       const updatedMoveIn = await tx.moveIn.update({
         where: { id },
@@ -288,6 +290,7 @@ export class MoveInService {
       // 5. Generate Immediate Move-In Rent Invoice
       const lease = moveIn.lease;
       let generatedInvoice: any = null;
+      let pendingNotification: any = null;
       if (lease && lease.tenantId && (lease.rentAmount || 0) > 0) {
         const dueDateStr = lease.startDate ? lease.startDate.toISOString().split('T')[0] : new Date().toISOString().split('T')[0];
         const tenantName = lease.tenant ? `${lease.tenant.firstName || ''} ${lease.tenant.lastName || ''}`.trim() : 'Resident';
@@ -349,26 +352,20 @@ export class MoveInService {
             },
           });
 
-          // Create notification for Property Manager
-          try {
-            await createNotification({
-              title: 'Move-In Invoice Generated',
-              message: `Immediate rent invoice of $${invoiceAmount} generated for ${tenantName} (${propertyName} - ${unitNumber}).`,
-              role: 'Property Manager',
-              type: 'success',
-              companyId: moveIn.companyId || lease.companyId,
-              targetId: generatedInvoice.id,
-              targetUrl: '/invoices',
-            });
-          } catch (notifErr) {
-            console.warn('Failed to send move-in invoice notification:', notifErr);
-          }
+          pendingNotification = {
+            title: 'Move-In Invoice Generated',
+            message: `Immediate rent invoice of $${invoiceAmount} generated for ${tenantName} (${propertyName} - ${unitNumber}).`,
+            role: 'Property Manager',
+            type: 'success',
+            companyId: moveIn.companyId || lease.companyId,
+            targetId: generatedInvoice.id,
+            targetUrl: '/invoices',
+          };
         } else {
           generatedInvoice = existingInvoice;
         }
       }
 
-      const validUserId = await getValidUserId(userId, tx);
       // 6. Create Audit Log
       await tx.auditLog.create({
         data: {
@@ -382,10 +379,22 @@ export class MoveInService {
       });
 
       return {
-        ...updatedMoveIn,
-        invoice: generatedInvoice,
+        result: {
+          ...updatedMoveIn,
+          invoice: generatedInvoice,
+        },
+        notificationPayload: pendingNotification,
       };
+    }, {
+      maxWait: 10000,
+      timeout: 30000,
     });
+
+    if (notificationPayload) {
+      createNotification(notificationPayload).catch((notifErr) => {
+        console.warn('Failed to send move-in invoice notification:', notifErr);
+      });
+    }
 
     // Generate any due/backdated monthly invoices up to today immediately on Move-In completion
     if (moveIn.leaseId) {
