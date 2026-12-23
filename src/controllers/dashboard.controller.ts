@@ -5,6 +5,32 @@ import { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import { getSoftDeletedSets } from '../utils/restoreBinFilter';
 
 export class DashboardController {
+  private filterCompanyExpenses(
+    allDbExpenses: any[],
+    companyId: string | undefined,
+    activePropertyIds: Set<string>,
+    activePropertyNames: Set<string>
+  ) {
+    if (!companyId) return allDbExpenses;
+    return allDbExpenses.filter((e) => {
+      let parsed: any = {};
+      try {
+        parsed = JSON.parse(e.description || '{}');
+      } catch {}
+      if (parsed.companyId && parsed.companyId !== companyId) {
+        return false;
+      }
+      if (parsed.propertyId) {
+        return activePropertyIds.has(parsed.propertyId);
+      }
+      const pName = String(parsed.propertyName || (e as any).propertyName || '').toLowerCase().trim();
+      if (pName && activePropertyNames.has(pName)) {
+        return true;
+      }
+      return Boolean(parsed.companyId && parsed.companyId === companyId);
+    });
+  }
+
   async getMetrics(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
       const companyId = req.user?.companyId;
@@ -122,23 +148,12 @@ export class DashboardController {
       const pendingRent = invoicePendingSum > 0 ? invoicePendingSum : paymentsPendingSum;
 
       const allDbExpenses = await prisma.expense.findMany({});
-      const companyExpenses = companyId
-        ? allDbExpenses.filter((e) => {
-            let parsed: any = {};
-            try { parsed = JSON.parse(e.description || '{}'); } catch {}
-            if (parsed.companyId && parsed.companyId !== companyId) {
-              return false;
-            }
-            if (parsed.propertyId) {
-              return activePropertyIds.has(parsed.propertyId);
-            }
-            const pName = String(parsed.propertyName || (e as any).propertyName || '').toLowerCase().trim();
-            if (pName && activePropertyNames.has(pName)) {
-              return true;
-            }
-            return Boolean(parsed.companyId && parsed.companyId === companyId);
-          })
-        : allDbExpenses;
+      const companyExpenses = this.filterCompanyExpenses(
+        allDbExpenses,
+        companyId,
+        activePropertyIds,
+        activePropertyNames
+      );
       const totalExpenses = companyExpenses.reduce((sum: number, e: any) => sum + (e.amount || 0), 0);
 
       // Open maintenance orders (both WorkOrders and ServiceRequests)
@@ -189,51 +204,13 @@ export class DashboardController {
   async getChartData(req: Request, res: Response, next: NextFunction) {
     try {
       const companyId = (req as AuthenticatedRequest).user?.companyId;
+      const softDeleted = await getSoftDeletedSets(companyId);
 
-      // Fetch all processed payments and expenses
-      const payments = await prisma.rentPayment.findMany({
-        where: {
-          status: 'Paid',
-          ...(companyId ? { companyId } : {}),
-        },
-      });
-
-      const activePropsForExpenses = await prisma.property.findMany({
-        where: {
-          ...(companyId ? { companyId } : {}),
-          status: { notIn: ['Inactive', 'Deleted'] },
-        },
-        select: { id: true, name: true },
-      });
-      const activePropertyIds = new Set(activePropsForExpenses.map((p) => p.id));
-      const activePropertyNames = new Set(
-        activePropsForExpenses.map((p) => String(p.name || '').toLowerCase().trim()).filter(Boolean)
-      );
-
-      const allDbExpenses = await prisma.expense.findMany({});
-      const expenses = companyId
-        ? allDbExpenses.filter((e) => {
-            let parsed: any = {};
-            try { parsed = JSON.parse(e.description || '{}'); } catch {}
-            if (parsed.companyId && parsed.companyId !== companyId) {
-              return false;
-            }
-            if (parsed.propertyId) {
-              return activePropertyIds.has(parsed.propertyId);
-            }
-            const pName = String(parsed.propertyName || (e as any).propertyName || '').toLowerCase().trim();
-            if (pName && activePropertyNames.has(pName)) {
-              return true;
-            }
-            return Boolean(parsed.companyId && parsed.companyId === companyId);
-          })
-        : allDbExpenses;
-
-      // Get last 6 months labels
-      const months = [];
       const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      const months: Array<{ month: string; year: number; monthNum: number }> = [];
       for (let i = 5; i >= 0; i--) {
         const d = new Date();
+        d.setDate(1);
         d.setMonth(d.getMonth() - i);
         months.push({
           month: monthNames[d.getMonth()],
@@ -242,62 +219,146 @@ export class DashboardController {
         });
       }
 
-      // Group payments and expenses dynamically
+      const activeProps = await prisma.property.findMany({
+        where: {
+          ...(companyId ? { companyId } : {}),
+          status: { notIn: ['Inactive', 'Draft', 'Deleted'] },
+        },
+        select: { id: true, name: true },
+      });
+      const nonDeletedProps = activeProps.filter((p) => !softDeleted.properties.has(p.id));
+      const activePropertyIds = new Set(nonDeletedProps.map((p) => p.id));
+      const activePropertyNames = new Set(
+        nonDeletedProps.map((p) => String(p.name || '').toLowerCase().trim()).filter(Boolean)
+      );
+
+      if (companyId && activePropertyIds.size === 0) {
+        return sendSuccess({
+          res,
+          data: {
+            revenueGrowth: months.map((m) => ({ month: m.month, revenue: 0 })),
+            maintenanceAnalytics: [],
+            incomeVsExpenses: months.map((m) => ({ month: m.month, income: 0, expenses: 0 })),
+            occupancyTrend: months.map((m) => ({ month: m.month, rate: 0 })),
+          },
+        });
+      }
+
+      const [rawPayments, allDbExpenses, rawUnits, rawWorkOrders, rawServiceRequests] = await Promise.all([
+        prisma.rentPayment.findMany({
+          where: {
+            status: { in: ['Paid', 'PartiallyPaid'] },
+            ...(companyId ? { companyId } : {}),
+            NOT: { referenceNumber: { startsWith: 'REFUND-' } },
+          },
+          select: {
+            id: true,
+            amount: true,
+            paidDate: true,
+            dueDate: true,
+            propertyId: true,
+            unitId: true,
+            tenantId: true,
+          },
+        }),
+        prisma.expense.findMany({}),
+        prisma.unit.findMany({
+          where: { propertyId: { in: Array.from(activePropertyIds) } },
+          select: { id: true, status: true },
+        }),
+        prisma.workOrder.findMany({
+          where: {
+            ...(companyId ? { companyId } : {}),
+            propertyId: { in: Array.from(activePropertyIds) },
+          },
+          select: {
+            id: true,
+            vendor: { select: { serviceType: true } },
+          },
+        }),
+        prisma.serviceRequest.findMany({
+          where: {
+            ...(companyId ? { companyId } : {}),
+            propertyId: { in: Array.from(activePropertyIds) },
+          },
+          select: {
+            id: true,
+            category: true,
+          },
+        }),
+      ]);
+
+      const payments = rawPayments.filter((p) => {
+        if (softDeleted.payments.has(p.id)) return false;
+        if (p.propertyId && !activePropertyIds.has(p.propertyId)) return false;
+        if (p.unitId && softDeleted.units.has(p.unitId)) return false;
+        if (p.tenantId && softDeleted.tenants.has(p.tenantId)) return false;
+        return true;
+      });
+
+      const expenses = this.filterCompanyExpenses(
+        allDbExpenses,
+        companyId,
+        activePropertyIds,
+        activePropertyNames
+      );
+
+      // Group real payments and expenses by calendar month (0 when empty — no mock figures)
       const incomeVsExpenses = months.map((m) => {
         const incomeSum = payments
           .filter((p) => {
             const date = new Date(p.paidDate || p.dueDate);
-            return date.getMonth() === m.monthNum && date.getFullYear() === m.year;
+            return !isNaN(date.getTime()) && date.getMonth() === m.monthNum && date.getFullYear() === m.year;
           })
-          .reduce((sum, p) => sum + (p.amount || 0), 0);
+          .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
         const expenseSum = expenses
           .filter((e) => {
             const date = new Date(e.date || e.createdAt);
-            return date.getMonth() === m.monthNum && date.getFullYear() === m.year;
+            return !isNaN(date.getTime()) && date.getMonth() === m.monthNum && date.getFullYear() === m.year;
           })
-          .reduce((sum, e) => sum + (e.amount || 0), 0);
+          .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
-        // Pre-populate with realistic defaults for empty database
         return {
           month: m.month,
-          income: incomeSum || (m.monthNum % 2 === 0 ? 95000 : 80000),
-          expenses: expenseSum || (m.monthNum % 2 === 0 ? 38000 : 32000),
+          income: Math.round(incomeSum * 100) / 100,
+          expenses: Math.round(expenseSum * 100) / 100,
         };
       });
 
-      let runningRevenue = 0;
-      const revenueGrowth = months.map((m) => {
-        const incomeSum = payments
-          .filter((p) => {
-            const date = new Date(p.paidDate || p.dueDate);
-            return date.getMonth() === m.monthNum && date.getFullYear() === m.year;
-          })
-          .reduce((sum, p) => sum + (p.amount || 0), 0);
+      const revenueGrowth = incomeVsExpenses.map((m) => ({
+        month: m.month,
+        revenue: m.income,
+      }));
 
-        runningRevenue += incomeSum;
-        return {
-          month: m.month,
-          revenue: runningRevenue || (m.monthNum === 0 ? 95000 : 95000 + m.monthNum * 3000),
-        };
+      const activeUnits = rawUnits.filter((u) => !softDeleted.units.has(u.id) && String(u.status) !== 'Deleted');
+      const occupiedUnitsCount = activeUnits.filter((u) => u.status === 'Occupied').length;
+      const realOccupancyRate =
+        activeUnits.length > 0 ? Math.min(100, parseFloat(((occupiedUnitsCount / activeUnits.length) * 100).toFixed(1))) : 0;
+
+      const occupancyTrend = months.map((m) => ({
+        month: m.month,
+        rate: realOccupancyRate,
+      }));
+
+      const categoryCounts: Record<string, number> = {};
+      rawWorkOrders.forEach((wo) => {
+        if (softDeleted.workOrders.has(wo.id)) return;
+        const cat = wo.vendor?.serviceType || 'General';
+        categoryCounts[cat] = (categoryCounts[cat] || 0) + 1;
+      });
+      rawServiceRequests.forEach((sr) => {
+        if (softDeleted.serviceRequests.has(sr.id)) return;
+        const cat = sr.category || 'General';
+        categoryCounts[cat] = (categoryCounts[cat] || 0) + 1;
       });
 
-      const maintenanceAnalytics = [
-        { name: 'Electrical', value: 12 },
-        { name: 'Plumbing', value: 18 },
-        { name: 'HVAC', value: 8 },
-        { name: 'Appliances', value: 15 },
-        { name: 'Other', value: 5 },
-      ];
-
-      const occupancyTrend = [
-        { month: 'Jan', rate: 88 },
-        { month: 'Feb', rate: 89 },
-        { month: 'Mar', rate: 91 },
-        { month: 'Apr', rate: 91 },
-        { month: 'May', rate: 92 },
-        { month: 'Jun', rate: 93 },
-      ];
+      const maintenanceAnalytics = Object.entries(categoryCounts).map(([category, count]) => ({
+        category,
+        name: category,
+        count,
+        value: count,
+      }));
 
       return sendSuccess({
         res,

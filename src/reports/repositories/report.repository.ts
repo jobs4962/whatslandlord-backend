@@ -1127,7 +1127,6 @@ export class ReportRepository {
     const whereClause: any = {
       propertyId: { in: activePropertyIds },
       ...(softDeleted.payments.length > 0 ? { id: { notIn: softDeleted.payments } } : {}),
-      ...(softDeleted.units.length > 0 ? { unitId: { notIn: softDeleted.units } } : {}),
       ...(softDeleted.tenants.length > 0 ? { tenantId: { notIn: softDeleted.tenants } } : {}),
       property: {
         status: { notIn: ['Inactive', 'Deleted', 'Draft'] },
@@ -1142,6 +1141,14 @@ export class ReportRepository {
     }
 
     const andConditions: any[] = [];
+    if (softDeleted.units.length > 0) {
+      andConditions.push({
+        OR: [
+          { unitId: null },
+          { unitId: { notIn: softDeleted.units } },
+        ],
+      });
+    }
 
     const emptyPaymentSummary = {
       totalCollectedAmount: 0,
@@ -1243,7 +1250,7 @@ export class ReportRepository {
       andConditions.push({
         OR: [
           { paidDate: dateCond },
-          { dueDate: dateCond },
+          { AND: [{ paidDate: null }, { dueDate: dateCond }] },
         ],
       });
     }
@@ -1328,16 +1335,18 @@ export class ReportRepository {
         partialPaidAmount += amt;
         partialPaidCount += 1;
         totalCollectedAmount += amt;
+        methodMap[methodRaw] = (methodMap[methodRaw] || 0) + 1;
       } else if (stNorm === 'paid' || stNorm === 'cleared' || stNorm === 'completed' || !stNorm) {
         fullPaidAmount += amt;
         fullPaidCount += 1;
         totalCollectedAmount += amt;
+        methodMap[methodRaw] = (methodMap[methodRaw] || 0) + 1;
       }
-      methodMap[methodRaw] = (methodMap[methodRaw] || 0) + 1;
     });
 
-    const averageTransaction = validAllPayments.length > 0
-      ? Math.round(totalCollectedAmount / validAllPayments.length)
+    const collectedCount = fullPaidCount + partialPaidCount;
+    const averageTransaction = collectedCount > 0
+      ? Math.round(totalCollectedAmount / collectedCount)
       : 0;
 
     return {

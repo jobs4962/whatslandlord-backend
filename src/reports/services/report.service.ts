@@ -1038,7 +1038,7 @@ export class ReportService {
         tenantId: p.tenantId,
         propertyId: p.propertyId,
         unitId: p.unitId || p.unit?.id || p.tenant?.unitId || '',
-        receiptNo: `#${idx + 1}`,
+        receiptNo: `#${(page - 1) * limit + idx + 1}`,
         tenantName: p.tenant ? `${p.tenant.firstName} ${p.tenant.lastName}` : (p.tenantName || 'N/A'),
         propertyName: p.property?.name || p.propertyName || 'Property',
         unitNumber: p.unit?.unitNumber
@@ -1065,12 +1065,22 @@ export class ReportService {
 
     let topMethod = 'N/A';
     let maxCount = 0;
-    Object.entries(methodCounts).forEach(([m, count]) => {
-      if (count > maxCount) {
-        maxCount = count;
-        topMethod = m;
-      }
-    });
+    const rawMethodMap: Record<string, number> = result.summary?.methodMap || {};
+    if (Object.keys(rawMethodMap).length > 0) {
+      Object.entries(rawMethodMap).forEach(([m, count]) => {
+        if (count > maxCount) {
+          maxCount = count;
+          topMethod = m === 'Offline_Partial' ? 'Offline (Partial)' : m;
+        }
+      });
+    } else {
+      Object.entries(methodCounts).forEach(([m, count]) => {
+        if (count > maxCount) {
+          maxCount = count;
+          topMethod = m;
+        }
+      });
+    }
 
     const averageTransaction = data.length > 0 ? Math.round(totalCollectedAmount / data.length) : 0;
 
