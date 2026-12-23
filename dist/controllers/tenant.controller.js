@@ -35,6 +35,10 @@ class TenantController {
                     },
                     screeningReports: true,
                     invoices: true,
+                    leases: {
+                        where: { status: 'Active' },
+                        select: { id: true, unitId: true, propertyId: true, status: true },
+                    },
                 },
             });
             const calcBalanceDue = (invs) => Number(invs
@@ -52,7 +56,24 @@ class TenantController {
             const tenants = rawTenants
                 .filter((t) => !softDeleted.tenants.has(t.id))
                 .map((t) => {
-                const isUnitDeleted = t.unitId && softDeleted.units.has(t.unitId);
+                const propId = t.unit?.propertyId || t.unit?.property?.id || null;
+                const propStatus = String(t.unit?.property?.status || '');
+                const isPropInvalid = (propId && (softDeleted.properties.has(propId) || softDeleted.inactiveProperties.has(propId))) ||
+                    propStatus === 'Deleted' ||
+                    propStatus === 'Inactive';
+                const isUnitInvalid = !t.unitId ||
+                    !t.unit ||
+                    softDeleted.units.has(t.unitId) ||
+                    String(t.unit?.status || '') === 'Deleted' ||
+                    (0, restoreBinFilter_js_1.isDeletedUnitRecord)(softDeleted, propId, t.unit?.unitNumber) ||
+                    Boolean(isPropInvalid);
+                const activeLeases = (t.leases || []).filter((l) => l.status === 'Active' &&
+                    !softDeleted.leases.has(l.id) &&
+                    (!l.propertyId || (!softDeleted.properties.has(l.propertyId) && !softDeleted.inactiveProperties.has(l.propertyId))) &&
+                    (!l.unitId || !softDeleted.units.has(l.unitId)));
+                const hasActiveUnit = Boolean(!isUnitInvalid);
+                const hasActiveLease = activeLeases.length > 0;
+                const canCreateInvoice = Boolean(String(t.status || '') === 'Active' && hasActiveUnit && hasActiveLease);
                 const filteredInvoices = (t.invoices || []).filter((inv) => {
                     if (softDeleted.invoices.has(inv.id))
                         return false;
@@ -64,8 +85,11 @@ class TenantController {
                 });
                 return {
                     ...t,
-                    unitId: isUnitDeleted ? null : t.unitId,
-                    unit: isUnitDeleted ? null : t.unit,
+                    unitId: isUnitInvalid ? null : t.unitId,
+                    unit: isUnitInvalid ? null : t.unit,
+                    leases: activeLeases,
+                    hasActiveLease,
+                    canCreateInvoice,
                     invoices: filteredInvoices,
                     balanceDue: calcBalanceDue(filteredInvoices),
                 };
