@@ -246,12 +246,60 @@ class PaymentService {
         return { provider: 'NONE', availableGateways: [], source: 'NONE' };
     }
     /**
+     * Ensures Tenant Portal online checkouts never exceed the tenant's unpaid invoice balance.
+     */
+    async assertTenantPaymentWithinBalance(user, amount, companyId) {
+        const role = String(user?.roleName || user?.role || '').trim();
+        if (role !== 'Tenant' || !user?.email)
+            return;
+        const targetCompanyId = companyId || user?.companyId;
+        const tenant = await database_1.default.tenant.findFirst({
+            where: {
+                email: String(user.email).trim(),
+                ...(targetCompanyId ? { companyId: targetCompanyId } : {}),
+            },
+            select: { id: true, companyId: true },
+        });
+        if (!tenant) {
+            throw new appError_1.AppError('Tenant account not found for payment.', 404, 'TENANT_NOT_FOUND');
+        }
+        const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(targetCompanyId || tenant.companyId || undefined);
+        const unpaidInvoices = await database_1.default.invoice.findMany({
+            where: {
+                tenantId: tenant.id,
+                ...(targetCompanyId ? { companyId: targetCompanyId } : {}),
+                status: { notIn: ['Paid', 'Fully Paid', 'FullyPaid', 'Void', 'Cancelled'] },
+            },
+            select: { id: true, amount: true, paidAmount: true, balance: true, propertyId: true, unitNumber: true },
+        });
+        const totalRemaining = unpaidInvoices.reduce((sum, inv) => {
+            if (softDeleted.invoices.has(inv.id))
+                return sum;
+            if (inv.propertyId && (softDeleted.properties.has(inv.propertyId) || softDeleted.inactiveProperties.has(inv.propertyId)))
+                return sum;
+            if ((0, restoreBinFilter_1.isDeletedUnitRecord)(softDeleted, inv.propertyId, inv.unitNumber))
+                return sum;
+            const amt = Number(inv.amount || 0);
+            const paid = Number(inv.paidAmount || 0);
+            const bal = inv.balance !== null && inv.balance !== undefined ? Math.max(0, Number(inv.balance)) : Math.max(0, amt - paid);
+            return sum + bal;
+        }, 0);
+        const roundedRemaining = Math.round(totalRemaining * 100) / 100;
+        if (roundedRemaining <= 0.005) {
+            throw new appError_1.AppError('No unpaid invoice balance remaining.', 400, 'NO_OUTSTANDING_BALANCE');
+        }
+        if (Number(amount) > roundedRemaining + 0.01) {
+            throw new appError_1.AppError(`Payment amount ($${Number(amount).toLocaleString()}) cannot exceed your outstanding balance ($${roundedRemaining.toLocaleString()}).`, 400, 'AMOUNT_EXCEEDS_BALANCE');
+        }
+    }
+    /**
      * Create Razorpay Order via live Razorpay API using strictly Property or Company credentials (NO .env fallback)
      */
     async createRazorpayOrder(amount, currency = 'USD', companyId, propertyId, user) {
         if (!Number.isFinite(amount) || amount <= 0) {
             throw new appError_1.AppError('Valid payment amount is required.', 400, 'VALIDATION_ERROR');
         }
+        await this.assertTenantPaymentWithinBalance(user, Number(amount), companyId);
         const creds = await this.resolveProviderCredentials('RAZORPAY', companyId, propertyId, user);
         const amountInPaise = Math.round(amount * 100);
         const authHeader = Buffer.from(`${creds.publicKey}:${creds.secretKey}`).toString('base64');
@@ -341,6 +389,7 @@ class PaymentService {
         if (!Number.isFinite(data.amount) || data.amount <= 0) {
             throw new appError_1.AppError('Valid payment amount is required.', 400, 'VALIDATION_ERROR');
         }
+        await this.assertTenantPaymentWithinBalance(data.user, Number(data.amount), data.companyId);
         const creds = await this.resolveProviderCredentials('STRIPE', data.companyId, data.propertyId, data.user);
         const unitAmount = Math.round(Number(data.amount) * 100);
         const label = creds.propertyName ? `Rent Payment - ${creds.propertyName}` : 'Rent Payment';
@@ -422,6 +471,7 @@ class PaymentService {
         if (!Number.isFinite(data.amount) || data.amount <= 0) {
             throw new appError_1.AppError('Valid payment amount is required.', 400, 'VALIDATION_ERROR');
         }
+        await this.assertTenantPaymentWithinBalance(data.user, Number(data.amount), data.companyId);
         const creds = await this.resolveProviderCredentials('AUTHORIZE_NET', data.companyId, data.propertyId, data.user);
         const isMobile = data.platform === 'mobile';
         const apiPrefix = data.apiPrefix || '/api/v1';
