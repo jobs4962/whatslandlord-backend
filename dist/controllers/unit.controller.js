@@ -4,6 +4,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.unitController = exports.UnitController = void 0;
+const client_1 = require("@prisma/client");
 const bcrypt_1 = __importDefault(require("bcrypt"));
 const database_1 = __importDefault(require("../config/database"));
 const apiResponse_1 = require("../utils/apiResponse");
@@ -13,6 +14,15 @@ const permanentDeleteHelper_1 = require("../utils/permanentDeleteHelper");
 const email_service_1 = require("../services/email.service");
 const companyLimits_1 = require("../utils/companyLimits");
 const billingAutomation_service_1 = require("../services/billingAutomation.service");
+function normalizeUnitStatus(status) {
+    if (!status)
+        return undefined;
+    if (status === 'Under Maintenance')
+        return client_1.UnitStatus.UnderMaintenance;
+    if (status === 'Vacant Needs Preparation')
+        return client_1.UnitStatus.Vacant_Needs_Preparation;
+    return status;
+}
 class UnitController {
     async checkLimit(req, res, next) {
         try {
@@ -239,6 +249,7 @@ class UnitController {
             if (existingUnit) {
                 throw new appError_1.AppError(`Unit "${unitNumber}" already exists in this property.`, 400, 'DUPLICATE_UNIT');
             }
+            const normalizedStatus = normalizeUnitStatus(status);
             const unit = await database_1.default.unit.create({
                 data: {
                     propertyId: targetPropertyId,
@@ -251,7 +262,7 @@ class UnitController {
                     rentAmount: parseFloat(rentAmount || '0'),
                     securityDeposit: parseFloat(securityDeposit || '0'),
                     availabilityDate: new Date(availabilityDate || Date.now()),
-                    status: status || 'Vacant',
+                    status: normalizedStatus || 'Vacant',
                     isLateFeeEnabled: isLateFeeEnabled !== undefined ? Boolean(isLateFeeEnabled) : false,
                     lateFeeType: lateFeeType || 'FLAT',
                     lateFeeAmount: lateFeeAmount !== undefined && lateFeeAmount !== null && lateFeeAmount !== '' ? parseFloat(lateFeeAmount) : null,
@@ -296,6 +307,7 @@ class UnitController {
                 if (!build)
                     throw new appError_1.AppError('Building not found.', 404, 'NOT_FOUND');
             }
+            const normalizedStatus = normalizeUnitStatus(status);
             const unit = await database_1.default.unit.update({
                 where: { id },
                 data: {
@@ -309,7 +321,7 @@ class UnitController {
                     rentAmount: rentAmount !== undefined ? parseFloat(rentAmount) : undefined,
                     securityDeposit: securityDeposit !== undefined ? parseFloat(securityDeposit) : undefined,
                     availabilityDate: availabilityDate ? new Date(availabilityDate) : undefined,
-                    status,
+                    status: normalizedStatus,
                     isLateFeeEnabled: isLateFeeEnabled !== undefined ? Boolean(isLateFeeEnabled) : undefined,
                     lateFeeType: lateFeeType !== undefined ? lateFeeType : undefined,
                     lateFeeAmount: lateFeeAmount !== undefined ? (lateFeeAmount === '' || lateFeeAmount === null ? null : parseFloat(lateFeeAmount)) : undefined,

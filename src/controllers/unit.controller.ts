@@ -1,4 +1,5 @@
 import { Response, NextFunction } from 'express';
+import { UnitStatus } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import prisma from '../config/database';
 import { sendSuccess } from '../utils/apiResponse';
@@ -13,6 +14,13 @@ import {
   parseDateUTC,
   calculateProratedFirstMonthRent,
 } from '../services/billingAutomation.service';
+
+function normalizeUnitStatus(status?: string): UnitStatus | undefined {
+  if (!status) return undefined;
+  if (status === 'Under Maintenance') return UnitStatus.UnderMaintenance;
+  if (status === 'Vacant Needs Preparation') return UnitStatus.Vacant_Needs_Preparation;
+  return status as UnitStatus;
+}
 
 export class UnitController {
   async checkLimit(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -286,6 +294,8 @@ export class UnitController {
         throw new AppError(`Unit "${unitNumber}" already exists in this property.`, 400, 'DUPLICATE_UNIT');
       }
 
+      const normalizedStatus = normalizeUnitStatus(status);
+
       const unit = await prisma.unit.create({
         data: {
           propertyId: targetPropertyId,
@@ -298,7 +308,7 @@ export class UnitController {
           rentAmount: parseFloat(rentAmount || '0'),
           securityDeposit: parseFloat(securityDeposit || '0'),
           availabilityDate: new Date(availabilityDate || Date.now()),
-          status: status || 'Vacant',
+          status: normalizedStatus || 'Vacant',
           isLateFeeEnabled: isLateFeeEnabled !== undefined ? Boolean(isLateFeeEnabled) : false,
           lateFeeType: lateFeeType || 'FLAT',
           lateFeeAmount: lateFeeAmount !== undefined && lateFeeAmount !== null && lateFeeAmount !== '' ? parseFloat(lateFeeAmount) : null,
@@ -360,6 +370,8 @@ export class UnitController {
         if (!build) throw new AppError('Building not found.', 404, 'NOT_FOUND');
       }
 
+      const normalizedStatus = normalizeUnitStatus(status);
+
       const unit = await prisma.unit.update({
         where: { id },
         data: {
@@ -373,7 +385,7 @@ export class UnitController {
           rentAmount: rentAmount !== undefined ? parseFloat(rentAmount) : undefined,
           securityDeposit: securityDeposit !== undefined ? parseFloat(securityDeposit) : undefined,
           availabilityDate: availabilityDate ? new Date(availabilityDate) : undefined,
-          status,
+          status: normalizedStatus,
           isLateFeeEnabled: isLateFeeEnabled !== undefined ? Boolean(isLateFeeEnabled) : undefined,
           lateFeeType: lateFeeType !== undefined ? lateFeeType : undefined,
           lateFeeAmount: lateFeeAmount !== undefined ? (lateFeeAmount === '' || lateFeeAmount === null ? null : parseFloat(lateFeeAmount)) : undefined,
