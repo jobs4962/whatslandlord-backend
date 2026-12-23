@@ -47,6 +47,28 @@ const billingAutomation_service_1 = require("./billingAutomation.service");
 const restoreBinFilter_1 = require("../utils/restoreBinFilter");
 const invoiceReconciliation_service_1 = require("./invoiceReconciliation.service");
 class PaymentService {
+    /** Maps UI/display payment method strings into valid Prisma PaymentMethod enum values. */
+    normalizePaymentMethod(rawMethod) {
+        const raw = String(rawMethod || 'ACH').trim();
+        const compact = raw.toLowerCase().replace(/[\s_-]/g, '');
+        const map = {
+            ach: 'ACH',
+            achdirect: 'ACH',
+            creditcard: 'CreditCard',
+            debitcard: 'DebitCard',
+            banktransfer: 'BankTransfer',
+            bankwire: 'BankTransfer',
+            wiretransfer: 'WireTransfer',
+            cash: 'Cash',
+            check: 'Check',
+            moneyorder: 'MoneyOrder',
+            zelle: 'Zelle',
+            offlinepartial: 'Offline_Partial',
+            'offline(partial)': 'Offline_Partial',
+            offline: 'Offline',
+        };
+        return map[compact] || 'CreditCard';
+    }
     async resolveTenantContext(companyId, propertyId, user) {
         let resolvedCompanyId = companyId;
         let resolvedPropertyId = propertyId;
@@ -706,27 +728,7 @@ class PaymentService {
                 }
             }
             const createdByValue = data.createdBy || (data.userRole === 'Tenant' ? 'Tenant Portal' : 'Manager');
-            // Sanitize paymentMethod and status into strictly valid Prisma enums
-            const validEnums = ['ACH', 'CreditCard', 'DebitCard', 'BankTransfer', 'WireTransfer', 'Cash', 'Check', 'MoneyOrder', 'Zelle', 'Offline', 'Offline_Partial'];
-            let normalizedMethod = data.paymentMethod || 'ACH';
-            if (normalizedMethod === 'Offline (Partial)' || normalizedMethod === 'Offline_Partial') {
-                normalizedMethod = 'Offline_Partial';
-            }
-            else if (normalizedMethod === 'Offline') {
-                normalizedMethod = 'Offline';
-            }
-            else if (normalizedMethod === 'Credit Card') {
-                normalizedMethod = 'CreditCard';
-            }
-            else if (normalizedMethod === 'Debit Card') {
-                normalizedMethod = 'DebitCard';
-            }
-            else if (normalizedMethod === 'Bank Transfer') {
-                normalizedMethod = 'BankTransfer';
-            }
-            else if (!validEnums.includes(normalizedMethod)) {
-                normalizedMethod = 'CreditCard';
-            }
+            const normalizedMethod = this.normalizePaymentMethod(data.paymentMethod);
             let normalizedStatus = 'Paid';
             if (data.status === 'Partially Paid' || data.status === 'PartiallyPaid' || normalizedMethod === 'Offline_Partial') {
                 normalizedStatus = 'PartiallyPaid';
@@ -904,12 +906,22 @@ class PaymentService {
             updateData.paidDate = new Date(data.paidDate);
         if (data.dueDate !== undefined)
             updateData.dueDate = new Date(data.dueDate);
-        if (data.paymentMethod !== undefined)
-            updateData.paymentMethod = data.paymentMethod;
+        if (data.paymentMethod !== undefined) {
+            updateData.paymentMethod = this.normalizePaymentMethod(data.paymentMethod);
+        }
         if (data.referenceNumber !== undefined)
             updateData.referenceNumber = data.referenceNumber;
-        if (data.status !== undefined)
+        if (data.status !== undefined) {
             updateData.status = data.status;
+        }
+        else if (updateData.paymentMethod !== undefined && updateData.paymentMethod !== existingPayment.paymentMethod) {
+            if (updateData.paymentMethod === 'Offline_Partial') {
+                updateData.status = 'PartiallyPaid';
+            }
+            else if (existingPayment.paymentMethod === 'Offline_Partial') {
+                updateData.status = 'Paid';
+            }
+        }
         await (0, invoiceReconciliation_service_1.ensurePaymentAllocationsTable)();
         return database_1.default.$transaction(async (tx) => {
             if (data.amount !== undefined && Number(data.amount) !== existingPayment.amount) {
