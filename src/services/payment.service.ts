@@ -43,6 +43,20 @@ export class PaymentService {
     return map[compact] || 'CreditCard';
   }
 
+  private isTenantOnlinePayment(payment: any): boolean {
+    const createdByStr = String(payment?.createdBy || '').toLowerCase().trim();
+    const methodStr = String(payment?.paymentMethod || '').trim();
+    const refStr = String(payment?.referenceNumber || '').toUpperCase().trim();
+    return (
+      createdByStr === 'tenant' ||
+      createdByStr.startsWith('tenant portal') ||
+      ['Razorpay', 'Stripe', 'AuthorizeNet'].includes(methodStr) ||
+      refStr.startsWith('STRIPE-') ||
+      refStr.startsWith('RAZORPAY-') ||
+      refStr.startsWith('AUTHNET-')
+    );
+  }
+
   private async resolveTenantContext(companyId?: string, propertyId?: string, user?: any) {
     let resolvedCompanyId = companyId;
     let resolvedPropertyId = propertyId;
@@ -1053,12 +1067,7 @@ export class PaymentService {
     }
 
     // Tenant online payments cannot be edited (locked by business rule)
-    const methodStr = String(existingPayment.paymentMethod || '');
-    if (
-      existingPayment.createdBy === 'Tenant' ||
-      existingPayment.createdBy === 'Tenant Portal' ||
-      ['Razorpay', 'Stripe', 'AuthorizeNet'].includes(methodStr)
-    ) {
+    if (this.isTenantOnlinePayment(existingPayment)) {
       throw new AppError('Online payments made from Tenant Portal cannot be modified.', 403, 'PAYMENT_LOCKED');
     }
 
@@ -1202,6 +1211,10 @@ export class PaymentService {
 
     if (!payment) {
       throw new AppError('Payment record not found.', 404, 'NOT_FOUND');
+    }
+
+    if (this.isTenantOnlinePayment(payment)) {
+      throw new AppError('Online payments made from Tenant Portal cannot be deleted.', 403, 'PAYMENT_LOCKED');
     }
 
     await ensurePaymentAllocationsTable();

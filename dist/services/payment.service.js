@@ -69,6 +69,17 @@ class PaymentService {
         };
         return map[compact] || 'CreditCard';
     }
+    isTenantOnlinePayment(payment) {
+        const createdByStr = String(payment?.createdBy || '').toLowerCase().trim();
+        const methodStr = String(payment?.paymentMethod || '').trim();
+        const refStr = String(payment?.referenceNumber || '').toUpperCase().trim();
+        return (createdByStr === 'tenant' ||
+            createdByStr.startsWith('tenant portal') ||
+            ['Razorpay', 'Stripe', 'AuthorizeNet'].includes(methodStr) ||
+            refStr.startsWith('STRIPE-') ||
+            refStr.startsWith('RAZORPAY-') ||
+            refStr.startsWith('AUTHNET-'));
+    }
     async resolveTenantContext(companyId, propertyId, user) {
         let resolvedCompanyId = companyId;
         let resolvedPropertyId = propertyId;
@@ -893,10 +904,7 @@ class PaymentService {
             throw new appError_1.AppError('Payment record not found.', 404, 'NOT_FOUND');
         }
         // Tenant online payments cannot be edited (locked by business rule)
-        const methodStr = String(existingPayment.paymentMethod || '');
-        if (existingPayment.createdBy === 'Tenant' ||
-            existingPayment.createdBy === 'Tenant Portal' ||
-            ['Razorpay', 'Stripe', 'AuthorizeNet'].includes(methodStr)) {
+        if (this.isTenantOnlinePayment(existingPayment)) {
             throw new appError_1.AppError('Online payments made from Tenant Portal cannot be modified.', 403, 'PAYMENT_LOCKED');
         }
         const updateData = {};
@@ -1019,6 +1027,9 @@ class PaymentService {
         });
         if (!payment) {
             throw new appError_1.AppError('Payment record not found.', 404, 'NOT_FOUND');
+        }
+        if (this.isTenantOnlinePayment(payment)) {
+            throw new appError_1.AppError('Online payments made from Tenant Portal cannot be deleted.', 403, 'PAYMENT_LOCKED');
         }
         await (0, invoiceReconciliation_service_1.ensurePaymentAllocationsTable)();
         return database_1.default.$transaction(async (tx) => {
