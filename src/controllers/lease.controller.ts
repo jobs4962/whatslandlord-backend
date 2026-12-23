@@ -17,6 +17,16 @@ export class LeaseController {
     }
   }
 
+  async getById(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      const companyId = req.user?.companyId;
+      const lease = await leaseService.getLeaseById(req.params.id as string, companyId);
+      return sendSuccess({ res, data: lease });
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async create(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
       const companyId = req.user?.companyId;

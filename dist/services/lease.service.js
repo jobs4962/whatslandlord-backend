@@ -69,6 +69,41 @@ class LeaseService {
             throw err;
         }
     }
+    async getLeaseById(id, companyId) {
+        const lease = await database_1.default.lease.findFirst({
+            where: {
+                id,
+                ...(companyId
+                    ? {
+                        OR: [
+                            { companyId },
+                            { property: { companyId } },
+                        ],
+                    }
+                    : {}),
+            },
+            include: {
+                tenant: true,
+                property: true,
+                unit: {
+                    include: {
+                        property: true,
+                    },
+                },
+                moveIn: {
+                    include: {
+                        inspections: {
+                            orderBy: { createdAt: 'desc' },
+                        },
+                    },
+                },
+            },
+        });
+        if (!lease) {
+            throw new appError_1.AppError('Lease not found.', 404, 'NOT_FOUND');
+        }
+        return lease;
+    }
     async createLease(data) {
         const createdLease = await database_1.default.$transaction(async (tx) => {
             const leaseStatus = data.status || 'Pending_Move_In';

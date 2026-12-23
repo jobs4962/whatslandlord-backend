@@ -69,6 +69,42 @@ export class LeaseService {
     }
   }
 
+  async getLeaseById(id: string, companyId?: string) {
+    const lease = await prisma.lease.findFirst({
+      where: {
+        id,
+        ...(companyId
+          ? {
+              OR: [
+                { companyId },
+                { property: { companyId } },
+              ],
+            }
+          : {}),
+      },
+      include: {
+        tenant: true,
+        property: true,
+        unit: {
+          include: {
+            property: true,
+          },
+        },
+        moveIn: {
+          include: {
+            inspections: {
+              orderBy: { createdAt: 'desc' },
+            },
+          },
+        },
+      },
+    });
+    if (!lease) {
+      throw new AppError('Lease not found.', 404, 'NOT_FOUND');
+    }
+    return lease;
+  }
+
   async createLease(data: any) {
     const createdLease = await prisma.$transaction(async (tx) => {
       const leaseStatus = data.status || 'Pending_Move_In';
