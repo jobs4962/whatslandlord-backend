@@ -129,127 +129,131 @@ export async function generateAutoInvoices() {
     });
 
     for (const lease of activeLeases) {
-      if (!lease.tenantId || !lease.startDate) continue;
-      if (
-        softDeleted.leases.has(lease.id) ||
-        softDeleted.tenants.has(lease.tenantId) ||
-        (lease.unitId && softDeleted.units.has(lease.unitId)) ||
-        (lease.propertyId && (softDeleted.properties.has(lease.propertyId) || softDeleted.inactiveProperties.has(lease.propertyId))) ||
-        (lease.property?.ownerId && softDeleted.owners.has(lease.property.ownerId))
-      ) {
-        continue;
-      }
-
-      const rawInvoiceStartStr = (lease.tenant as any)?.invoiceStartDate;
-      const parsedInvoiceStart = rawInvoiceStartStr ? parseDateUTC(rawInvoiceStartStr) : null;
-      const start = (parsedInvoiceStart && !isNaN(parsedInvoiceStart.getTime()))
-        ? parsedInvoiceStart
-        : parseDateUTC(lease.startDate.toISOString());
-      if (!start || start > today) continue;
-
-      let end = lease.endDate ? parseDateUTC(lease.endDate.toISOString()) : new Date(Date.UTC(2099, 11, 31));
-      if (!end) continue;
-
-      // If an active MoveOut is scheduled earlier than lease.endDate, stop & prorate at moveOut.scheduledDate
-      if (lease.moveOut && lease.moveOut.status !== 'CANCELLED' && lease.moveOut.scheduledDate) {
-        const moveOutEnd = parseDateUTC(lease.moveOut.scheduledDate.toISOString());
-        if (moveOutEnd && moveOutEnd < end) {
-          end = moveOutEnd;
+      try {
+        if (!lease.tenantId || !lease.startDate) continue;
+        if (
+          softDeleted.leases.has(lease.id) ||
+          softDeleted.tenants.has(lease.tenantId) ||
+          (lease.unitId && softDeleted.units.has(lease.unitId)) ||
+          (lease.propertyId && (softDeleted.properties.has(lease.propertyId) || softDeleted.inactiveProperties.has(lease.propertyId))) ||
+          (lease.property?.ownerId && softDeleted.owners.has(lease.property.ownerId))
+        ) {
+          continue;
         }
-      }
 
-      // Option A: If renewal was accepted for this lease, tenant continues into next lease without end-month proration
-      const isRenewalAccepted = lease.renewal?.status === 'ACCEPTED';
-      const endYearMonth = end.toISOString().slice(0, 7);
+        const rawInvoiceStartStr = (lease.tenant as any)?.invoiceStartDate;
+        const parsedInvoiceStart = rawInvoiceStartStr ? parseDateUTC(rawInvoiceStartStr) : null;
+        const start = (parsedInvoiceStart && !isNaN(parsedInvoiceStart.getTime()))
+          ? parsedInvoiceStart
+          : parseDateUTC(lease.startDate.toISOString());
+        if (!start || start > today) continue;
 
-      // Verify today is not past lease end date
-      const limitDate = today < end ? today : end;
+        let end = lease.endDate ? parseDateUTC(lease.endDate.toISOString()) : new Date(Date.UTC(2099, 11, 31));
+        if (!end) continue;
 
-      // Batch fetch existing rent invoices for this tenant to avoid connection pool exhaustion
-      const existingInvoices = await prisma.invoice.findMany({
-        where: {
-          tenantId: lease.tenantId,
-          lineItems: {
-            contains: 'Rent',
-          },
-        },
-        select: {
-          dueDate: true,
-        },
-      });
-      // Deduplicate by YYYY-MM so a month never gets two rent invoices (e.g. 1st vs 10th/15th),
-      // and never regenerate months sitting in Restore Bin or permanently purged
-      const existingYearMonths = new Set(
-        existingInvoices
-          .map((i: any) => String(i.dueDate || '').slice(0, 7))
-          .filter(Boolean)
-      );
-      const suppressedMonths = suppressedBillingMonthsMap.get(lease.tenantId);
-      if (suppressedMonths) {
-        suppressedMonths.forEach((ym) => existingYearMonths.add(ym));
-      }
-
-      let elapsedMonths = 0;
-      let currentBillingDate = new Date(start.getTime());
-
-      while (currentBillingDate <= limitDate) {
-        const billingDateStr = currentBillingDate.toISOString().split('T')[0];
-        const billingYearMonth = billingDateStr.slice(0, 7);
-
-        if (!existingYearMonths.has(billingYearMonth)) {
-          const tenantName = lease.tenant ? `${lease.tenant.firstName || ''} ${lease.tenant.lastName || ''}`.trim() : 'Tenant';
-          const isFirstMonth = elapsedMonths === 0;
-          const isLastMonth = !isRenewalAccepted && billingYearMonth === endYearMonth;
-
-          const proration = isFirstMonth && isLastMonth
-            ? calculateProratedLastMonthRent(lease.rentAmount, end, start)
-            : isFirstMonth
-            ? calculateProratedFirstMonthRent(lease.rentAmount, start)
-            : isLastMonth
-            ? calculateProratedLastMonthRent(lease.rentAmount, end)
-            : { amount: lease.rentAmount, isProrated: false, daysInMonth: 0, remainingDays: 0 };
-          const invoiceAmount = proration.amount;
-          const lineItems = [
-            {
-              description: proration.isProrated
-                ? `Prorated Rent Charge (${proration.remainingDays}/${proration.daysInMonth} days)`
-                : 'Rent Charge',
-              amount: invoiceAmount,
-            },
-          ];
-
-          const createdInvoice = await prisma.invoice.create({
-            data: {
-              tenantId: lease.tenantId,
-              tenantName,
-              propertyId: lease.propertyId,
-              propertyName: lease.property?.name || 'Property',
-              unitNumber: lease.unit?.unitNumber || 'Unit',
-              dueDate: billingDateStr,
-              amount: invoiceAmount,
-              balance: invoiceAmount,
-              paidAmount: 0,
-              status: 'Sent',
-              lineItems: JSON.stringify(lineItems),
-              notes: proration.isProrated
-                ? `Auto-generated prorated rent invoice for ${billingDateStr} (${proration.remainingDays}/${proration.daysInMonth} days)`
-                : `Auto-generated rent invoice for billing cycle starting ${billingDateStr}`,
-              companyId: lease.companyId,
-            },
-          });
-          existingYearMonths.add(billingYearMonth);
-          console.log(`[Auto-Billing (NY)] Created invoice for ${tenantName} for cycle date ${billingDateStr} (amount: $${invoiceAmount})`);
-
-          if (lease.companyId && createdInvoice.tenantId) {
-            emailService.sendInvoiceGeneratedEmail(lease.companyId, createdInvoice).catch((err) => {
-              console.error('[Auto-Billing Invoice Email Trigger] Error:', err);
-            });
+        // If an active MoveOut is scheduled earlier than lease.endDate, stop & prorate at moveOut.scheduledDate
+        if (lease.moveOut && lease.moveOut.status !== 'CANCELLED' && lease.moveOut.scheduledDate) {
+          const moveOutEnd = parseDateUTC(lease.moveOut.scheduledDate.toISOString());
+          if (moveOutEnd && moveOutEnd < end) {
+            end = moveOutEnd;
           }
         }
 
-        // Advance to the 1st of the next billing cycle month (2nd month onwards is always 1st of month)
-        elapsedMonths++;
-        currentBillingDate = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + elapsedMonths, 1));
+        // Option A: If renewal was accepted for this lease, tenant continues into next lease without end-month proration
+        const isRenewalAccepted = lease.renewal?.status === 'ACCEPTED';
+        const endYearMonth = end.toISOString().slice(0, 7);
+
+        // Verify today is not past lease end date
+        const limitDate = today < end ? today : end;
+
+        // Batch fetch existing rent invoices for this tenant to avoid connection pool exhaustion
+        const existingInvoices = await prisma.invoice.findMany({
+          where: {
+            tenantId: lease.tenantId,
+            lineItems: {
+              contains: 'Rent',
+            },
+          },
+          select: {
+            dueDate: true,
+          },
+        });
+        // Deduplicate by YYYY-MM so a month never gets two rent invoices (e.g. 1st vs 10th/15th),
+        // and never regenerate months sitting in Restore Bin or permanently purged
+        const existingYearMonths = new Set(
+          existingInvoices
+            .map((i: any) => String(i.dueDate || '').slice(0, 7))
+            .filter(Boolean)
+        );
+        const suppressedMonths = suppressedBillingMonthsMap.get(lease.tenantId);
+        if (suppressedMonths) {
+          suppressedMonths.forEach((ym) => existingYearMonths.add(ym));
+        }
+
+        let elapsedMonths = 0;
+        let currentBillingDate = new Date(start.getTime());
+
+        while (currentBillingDate <= limitDate) {
+          const billingDateStr = currentBillingDate.toISOString().split('T')[0];
+          const billingYearMonth = billingDateStr.slice(0, 7);
+
+          if (!existingYearMonths.has(billingYearMonth)) {
+            const tenantName = lease.tenant ? `${lease.tenant.firstName || ''} ${lease.tenant.lastName || ''}`.trim() : 'Tenant';
+            const isFirstMonth = elapsedMonths === 0;
+            const isLastMonth = !isRenewalAccepted && billingYearMonth === endYearMonth;
+
+            const proration = isFirstMonth && isLastMonth
+              ? calculateProratedLastMonthRent(lease.rentAmount, end, start)
+              : isFirstMonth
+              ? calculateProratedFirstMonthRent(lease.rentAmount, start)
+              : isLastMonth
+              ? calculateProratedLastMonthRent(lease.rentAmount, end)
+              : { amount: lease.rentAmount, isProrated: false, daysInMonth: 0, remainingDays: 0 };
+            const invoiceAmount = proration.amount;
+            const lineItems = [
+              {
+                description: proration.isProrated
+                  ? `Prorated Rent Charge (${proration.remainingDays}/${proration.daysInMonth} days)`
+                  : 'Rent Charge',
+                amount: invoiceAmount,
+              },
+            ];
+
+            const createdInvoice = await prisma.invoice.create({
+              data: {
+                tenantId: lease.tenantId,
+                tenantName,
+                propertyId: lease.propertyId,
+                propertyName: lease.property?.name || 'Property',
+                unitNumber: lease.unit?.unitNumber || 'Unit',
+                dueDate: billingDateStr,
+                amount: invoiceAmount,
+                balance: invoiceAmount,
+                paidAmount: 0,
+                status: 'Sent',
+                lineItems: JSON.stringify(lineItems),
+                notes: proration.isProrated
+                  ? `Auto-generated prorated rent invoice for ${billingDateStr} (${proration.remainingDays}/${proration.daysInMonth} days)`
+                  : `Auto-generated rent invoice for billing cycle starting ${billingDateStr}`,
+                companyId: lease.companyId,
+              },
+            });
+            existingYearMonths.add(billingYearMonth);
+            console.log(`[Auto-Billing (NY)] Created invoice for ${tenantName} for cycle date ${billingDateStr} (amount: $${invoiceAmount})`);
+
+            if (lease.companyId && createdInvoice.tenantId) {
+              emailService.sendInvoiceGeneratedEmail(lease.companyId, createdInvoice).catch((err) => {
+                console.error('[Auto-Billing Invoice Email Trigger] Error:', err);
+              });
+            }
+          }
+
+          // Advance to the 1st of the next billing cycle month (2nd month onwards is always 1st of month)
+          elapsedMonths++;
+          currentBillingDate = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + elapsedMonths, 1));
+        }
+      } catch (leaseError) {
+        console.error(`[Auto-Billing (NY)] Skipping lease ${lease.id} (tenant ${lease.tenantId}) due to error:`, leaseError);
       }
     }
   } catch (error) {
@@ -297,127 +301,131 @@ export async function generateAutoLateFees() {
     });
 
     for (const inv of unpaidInvoices) {
-      if (!inv.dueDate) continue;
-      if (softDeleted.invoices.has(inv.id)) continue;
-      if (inv.tenantId && softDeleted.tenants.has(inv.tenantId)) continue;
-      if (inv.tenantId) {
-        const invYearMonth = extractBillingYearMonth(inv.dueDate);
-        if (invYearMonth && suppressedBillingMonthsMap.get(inv.tenantId)?.has(invYearMonth)) {
+      try {
+        if (!inv.dueDate) continue;
+        if (softDeleted.invoices.has(inv.id)) continue;
+        if (inv.tenantId && softDeleted.tenants.has(inv.tenantId)) continue;
+        if (inv.tenantId) {
+          const invYearMonth = extractBillingYearMonth(inv.dueDate);
+          if (invYearMonth && suppressedBillingMonthsMap.get(inv.tenantId)?.has(invYearMonth)) {
+            continue;
+          }
+        }
+        const resolvedPropertyId = inv.propertyId || inv.tenant?.unit?.propertyId || null;
+        if (
+          resolvedPropertyId &&
+          (softDeleted.properties.has(resolvedPropertyId) ||
+            softDeleted.inactiveProperties.has(resolvedPropertyId))
+        ) {
           continue;
         }
-      }
-      const resolvedPropertyId = inv.propertyId || inv.tenant?.unit?.propertyId || null;
-      if (
-        resolvedPropertyId &&
-        (softDeleted.properties.has(resolvedPropertyId) ||
-          softDeleted.inactiveProperties.has(resolvedPropertyId))
-      ) {
-        continue;
-      }
-      if (inv.tenant?.unitId && softDeleted.units.has(inv.tenant.unitId)) continue;
-      if (isDeletedUnitRecord(softDeleted, resolvedPropertyId, inv.unitNumber)) continue;
+        if (inv.tenant?.unitId && softDeleted.units.has(inv.tenant.unitId)) continue;
+        if (isDeletedUnitRecord(softDeleted, resolvedPropertyId, inv.unitNumber)) continue;
 
-      const companyConfig = (inv.companyId && companySettingsMap.get(inv.companyId)) || {
-        graceDays: 10,
-        feeAmount: 50,
-        feeType: 'FLAT',
-        enabled: true,
-      };
+        const companyConfig = (inv.companyId && companySettingsMap.get(inv.companyId)) || {
+          graceDays: 10,
+          feeAmount: 50,
+          feeType: 'FLAT',
+          enabled: true,
+        };
 
-      // Resolve unit-wise late fee policy:
-      let unit = inv.tenant?.unit;
-      if (!unit && inv.propertyId && inv.unitNumber) {
-        unit = await prisma.unit.findFirst({
-          where: {
-            propertyId: inv.propertyId,
-            unitNumber: inv.unitNumber,
-          },
-        });
-      }
-
-      let policy = { ...companyConfig };
-      if (unit) {
-        if (unit.isLateFeeEnabled === true) {
-          policy = {
-            enabled: true,
-            graceDays: unit.lateFeeGraceDays ?? companyConfig.graceDays,
-            feeAmount: unit.lateFeeAmount ?? companyConfig.feeAmount,
-            feeType: unit.lateFeeType || companyConfig.feeType,
-          };
-        } else if (unit.isLateFeeEnabled === false) {
-          // Explicitly disabled for this unit
-          policy.enabled = false;
-        }
-      }
-
-      if (!policy.enabled) continue;
-
-      // Ensure it is a rent-related invoice
-      const lineItemsStr = String(inv.lineItems || '').toLowerCase();
-      if (!lineItemsStr.includes('rent')) continue;
-      if (lineItemsStr.includes('late fee')) continue;
-
-      const due = parseDateUTC(inv.dueDate);
-      if (!due) continue;
-
-      // Calculate difference in full calendar days (New York Time)
-      const diffTime = today.getTime() - due.getTime();
-      const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
-
-      // Dynamic grace period check
-      if (diffDays >= policy.graceDays) {
-        // Mark original invoice as Overdue if status is 'Sent', 'Draft', or 'Pending'
-        if (inv.status === 'Sent' || inv.status === 'Draft' || inv.status === 'Pending') {
-          await prisma.invoice.update({
-            where: { id: inv.id },
-            data: { status: 'Overdue' },
+        // Resolve unit-wise late fee policy:
+        let unit = inv.tenant?.unit;
+        if (!unit && inv.propertyId && inv.unitNumber) {
+          unit = await prisma.unit.findFirst({
+            where: {
+              propertyId: inv.propertyId,
+              unitNumber: inv.unitNumber,
+            },
           });
         }
 
-        // Check if a Late Fee invoice has already been issued for this specific rent invoice
-        const existingLateFee = await prisma.invoice.findFirst({
-          where: {
-            tenantId: inv.tenantId,
-            lineItems: {
-              contains: 'Late Fee Charge',
-            },
-            OR: [
-              { notes: { contains: inv.id } },
-              { notes: { contains: inv.dueDate } },
-            ],
-          },
-        });
+        let policy = { ...companyConfig };
+        if (unit) {
+          if (unit.isLateFeeEnabled === true) {
+            policy = {
+              enabled: true,
+              graceDays: unit.lateFeeGraceDays ?? companyConfig.graceDays,
+              feeAmount: unit.lateFeeAmount ?? companyConfig.feeAmount,
+              feeType: unit.lateFeeType || companyConfig.feeType,
+            };
+          } else if (unit.isLateFeeEnabled === false) {
+            // Explicitly disabled for this unit
+            policy.enabled = false;
+          }
+        }
 
-        if (!existingLateFee) {
-          let feeVal = policy.feeAmount;
-          if (policy.feeType === 'PERCENTAGE') {
-            feeVal = Math.round((Number(inv.amount || 0) * (policy.feeAmount / 100)) * 100) / 100;
+        if (!policy.enabled) continue;
+
+        // Ensure it is a rent-related invoice
+        const lineItemsStr = String(inv.lineItems || '').toLowerCase();
+        if (!lineItemsStr.includes('rent')) continue;
+        if (lineItemsStr.includes('late fee')) continue;
+
+        const due = parseDateUTC(inv.dueDate);
+        if (!due) continue;
+
+        // Calculate difference in full calendar days (New York Time)
+        const diffTime = today.getTime() - due.getTime();
+        const diffDays = Math.floor(diffTime / (1000 * 60 * 60 * 24));
+
+        // Dynamic grace period check
+        if (diffDays >= policy.graceDays) {
+          // Mark original invoice as Overdue if status is 'Sent', 'Draft', or 'Pending'
+          if (inv.status === 'Sent' || inv.status === 'Draft' || inv.status === 'Pending') {
+            await prisma.invoice.update({
+              where: { id: inv.id },
+              data: { status: 'Overdue' },
+            });
           }
 
-          const lineItems = [
-            { description: `Late Fee Charge (${policy.graceDays}-Day Grace Period Exceeded)`, amount: feeVal },
-          ];
-
-          await prisma.invoice.create({
-            data: {
+          // Check if a Late Fee invoice has already been issued for this specific rent invoice
+          const existingLateFee = await prisma.invoice.findFirst({
+            where: {
               tenantId: inv.tenantId,
-              tenantName: inv.tenantName,
-              propertyId: inv.propertyId,
-              propertyName: inv.propertyName,
-              unitNumber: inv.unitNumber,
-              dueDate: todayStr,
-              amount: feeVal,
-              balance: feeVal,
-              paidAmount: 0,
-              status: 'Sent',
-              lineItems: JSON.stringify(lineItems),
-              notes: `Automated $${feeVal} late fee applied after ${policy.graceDays}-day grace period for rent due on ${inv.dueDate} [Ref: ${inv.id}]`,
-              companyId: inv.companyId,
+              lineItems: {
+                contains: 'Late Fee Charge',
+              },
+              OR: [
+                { notes: { contains: inv.id } },
+                { notes: { contains: inv.dueDate } },
+              ],
             },
           });
 
-          console.log(`[Auto-Billing (NY)] Applied $${feeVal} Late Fee after ${policy.graceDays} days for tenant ${inv.tenantName} for overdue rent invoice ${inv.id} due on ${inv.dueDate}`);
+          if (!existingLateFee) {
+            let feeVal = policy.feeAmount;
+            if (policy.feeType === 'PERCENTAGE') {
+              feeVal = Math.round((Number(inv.amount || 0) * (policy.feeAmount / 100)) * 100) / 100;
+            }
+
+            const lineItems = [
+              { description: `Late Fee Charge (${policy.graceDays}-Day Grace Period Exceeded)`, amount: feeVal },
+            ];
+
+            await prisma.invoice.create({
+              data: {
+                tenantId: inv.tenantId,
+                tenantName: inv.tenantName,
+                propertyId: inv.propertyId,
+                propertyName: inv.propertyName,
+                unitNumber: inv.unitNumber,
+                dueDate: todayStr,
+                amount: feeVal,
+                balance: feeVal,
+                paidAmount: 0,
+                status: 'Sent',
+                lineItems: JSON.stringify(lineItems),
+                notes: `Automated $${feeVal} late fee applied after ${policy.graceDays}-day grace period for rent due on ${inv.dueDate} [Ref: ${inv.id}]`,
+                companyId: inv.companyId,
+              },
+            });
+
+            console.log(`[Auto-Billing (NY)] Applied $${feeVal} Late Fee after ${policy.graceDays} days for tenant ${inv.tenantName} for overdue rent invoice ${inv.id} due on ${inv.dueDate}`);
+          }
         }
+      } catch (invError) {
+        console.error(`[Auto-Billing (NY)] Skipping late fee for invoice ${inv.id} (tenant ${inv.tenantId}) due to error:`, invError);
       }
     }
   } catch (error) {
