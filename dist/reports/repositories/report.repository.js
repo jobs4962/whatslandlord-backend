@@ -486,7 +486,32 @@ class ReportRepository {
                 ],
             });
         }
-        if (status && status !== 'All Statuses' && status !== 'all') {
+        const normalizedStatusFilter = status && status !== 'All Statuses' && status !== 'all'
+            ? String(status).toLowerCase().replace(/[\s_-]/g, '')
+            : '';
+        if (normalizedStatusFilter === 'unpaid') {
+            andConditions.push({
+                status: { in: ['Sent', 'Unpaid', 'UNPAID', 'Pending', 'Draft'] },
+                paidAmount: { lte: 0 },
+            });
+        }
+        else if (normalizedStatusFilter === 'overdue') {
+            andConditions.push({
+                OR: [
+                    { status: { in: ['Overdue', 'OVERDUE', 'Sent', 'Unpaid', 'UNPAID', 'Pending'] } },
+                    { balance: { gt: 0 } },
+                ],
+            });
+        }
+        else if (normalizedStatusFilter === 'partiallypaid' || normalizedStatusFilter === 'partial') {
+            andConditions.push({
+                OR: [
+                    { status: { in: ['Partially Paid', 'PartiallyPaid', 'PARTIAL'] } },
+                    { AND: [{ paidAmount: { gt: 0 } }, { balance: { gt: 0 } }] },
+                ],
+            });
+        }
+        else if (normalizedStatusFilter) {
             andConditions.push({ status });
         }
         else {
@@ -538,6 +563,7 @@ class ReportRepository {
             },
             orderBy,
         });
+        const todayMs = new Date().getTime();
         const allDelinquentInvoices = rawDelinquentInvoices.filter((inv) => {
             if (!inv.tenantId || inv.tenantId === 'default' || !inv.tenant)
                 return false;
@@ -552,9 +578,27 @@ class ReportRepository {
                 return false;
             if (inv.tenant.unitId && inv.tenant.unitId !== matchedUnit.id)
                 return false;
-            const bal = Number(inv.balance ?? (Number(inv.amount || 0) - Number(inv.paidAmount || 0)));
+            const amt = Number(inv.amount || 0);
+            const paid = Number(inv.paidAmount || 0);
+            const bal = Number(inv.balance ?? (amt - paid));
             if (bal <= 0)
                 return false;
+            if (normalizedStatusFilter) {
+                const dueMs = inv.dueDate ? new Date(inv.dueDate).getTime() : todayMs;
+                const daysLate = Math.floor(Math.max(0, todayMs - dueMs) / (1000 * 60 * 60 * 24));
+                const rawSt = String(inv.status || '').toLowerCase();
+                const computedStatus = paid > 0 && bal > 0
+                    ? 'partiallypaid'
+                    : daysLate > 0 || rawSt === 'overdue'
+                        ? 'overdue'
+                        : 'unpaid';
+                if (normalizedStatusFilter === 'unpaid' && computedStatus !== 'unpaid')
+                    return false;
+                if (normalizedStatusFilter === 'overdue' && computedStatus !== 'overdue')
+                    return false;
+                if ((normalizedStatusFilter === 'partiallypaid' || normalizedStatusFilter === 'partial') && computedStatus !== 'partiallypaid')
+                    return false;
+            }
             if (search && String(search).trim()) {
                 const q = String(search).trim().toLowerCase();
                 const tFull = inv.tenant ? `${inv.tenant.firstName || ''} ${inv.tenant.lastName || ''}`.toLowerCase() : String(inv.tenantName || '').toLowerCase();
@@ -600,7 +644,6 @@ class ReportRepository {
         let totalOriginalAmount = 0;
         let totalDaysLateSum = 0;
         const uniqueTenantIds = new Set();
-        const todayMs = new Date().getTime();
         allDelinquentInvoices.forEach((inv) => {
             const bal = Number(inv.balance ?? (Number(inv.amount || 0) - Number(inv.paidAmount || 0)));
             totalDelinquentBalance += Math.max(0, bal);
