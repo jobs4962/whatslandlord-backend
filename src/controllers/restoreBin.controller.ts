@@ -9,6 +9,7 @@ import {
   isDeletedUnitRecord,
   SoftDeletedSets,
   recordDeletedBillingCycle,
+  recordDeletedBillingCycleRange,
   removeDeletedBillingCycle,
 } from '../utils/restoreBinFilter';
 import {
@@ -984,6 +985,13 @@ export class RestoreBinController {
               unitId: restoredUnitId,
             },
           });
+          // Skip all months while tenant was Inactive (through the reactivation month) so billing resumes next month
+          await recordDeletedBillingCycleRange(
+            entityId,
+            item.deletedAt || item.createdAt || new Date(),
+            new Date(),
+            item.companyId || companyId || null
+          );
         } else {
           const resolvedFirstName = entityData.firstName || item.title?.split(' ')[0] || 'Tenant';
           const resolvedLastName = entityData.lastName || item.title?.split(' ').slice(1).join(' ') || 'User';

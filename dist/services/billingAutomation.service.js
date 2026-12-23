@@ -79,10 +79,24 @@ async function generateAutoInvoices() {
             (0, restoreBinFilter_1.getSoftDeletedSets)(),
             (0, restoreBinFilter_1.getSuppressedBillingMonthsMap)(),
         ]);
-        // Fetch active leases that have already started
+        // Fetch billable leases:
+        // - Active leases
+        // - Expired leases whose renewal was ACCEPTED (keep billing old rent up to lease endDate)
+        // - Terminated leases whose renewal was REJECTED while Move-Out is not yet COMPLETED/CANCELLED
         const activeLeases = await database_1.default.lease.findMany({
             where: {
-                status: 'Active',
+                OR: [
+                    { status: 'Active' },
+                    {
+                        status: 'Expired',
+                        renewal: { is: { status: 'ACCEPTED' } },
+                    },
+                    {
+                        status: 'Terminated',
+                        renewal: { is: { status: 'REJECTED' } },
+                        moveOut: { is: { status: { notIn: ['COMPLETED', 'CANCELLED'] } } },
+                    },
+                ],
                 tenant: {
                     status: { not: 'Inactive' },
                 },
@@ -96,6 +110,9 @@ async function generateAutoInvoices() {
                 unit: true,
                 renewal: true,
                 moveOut: true,
+            },
+            orderBy: {
+                startDate: 'asc',
             },
         });
         for (const lease of activeLeases) {
@@ -217,7 +234,10 @@ async function generateAutoLateFees() {
     try {
         const today = getNewYorkDate();
         const todayStr = today.toISOString().split('T')[0];
-        const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)();
+        const [softDeleted, suppressedBillingMonthsMap] = await Promise.all([
+            (0, restoreBinFilter_1.getSoftDeletedSets)(),
+            (0, restoreBinFilter_1.getSuppressedBillingMonthsMap)(),
+        ]);
         // Pre-fetch company late fee settings
         const companies = await database_1.default.company.findMany();
         const companySettingsMap = new Map();
@@ -253,6 +273,12 @@ async function generateAutoLateFees() {
                 continue;
             if (inv.tenantId && softDeleted.tenants.has(inv.tenantId))
                 continue;
+            if (inv.tenantId) {
+                const invYearMonth = (0, restoreBinFilter_1.extractBillingYearMonth)(inv.dueDate);
+                if (invYearMonth && suppressedBillingMonthsMap.get(inv.tenantId)?.has(invYearMonth)) {
+                    continue;
+                }
+            }
             const resolvedPropertyId = inv.propertyId || inv.tenant?.unit?.propertyId || null;
             if (resolvedPropertyId &&
                 (softDeleted.properties.has(resolvedPropertyId) ||

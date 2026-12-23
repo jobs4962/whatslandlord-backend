@@ -176,6 +176,48 @@ export async function recordDeletedBillingCycle(
 }
 
 /**
+ * Marks every billing month from `startDate` through `endDate` (NY calendar months, inclusive)
+ * as suppressed for a reactivated tenant so inactive months + reactivation month never
+ * generate retroactive rent invoices or late fees, while future months resume normally.
+ */
+export async function recordDeletedBillingCycleRange(
+  tenantId?: string | null,
+  startDate?: Date | string | null,
+  endDate?: Date | string | null,
+  companyId?: string | null
+): Promise<void> {
+  if (!tenantId || tenantId === 'default' || !startDate) return;
+
+  const toNYYearMonth = (val: Date | string): string => {
+    const dt = val instanceof Date ? val : new Date(val);
+    if (isNaN(dt.getTime())) return '';
+    return dt.toLocaleDateString('en-CA', { timeZone: 'America/New_York' }).slice(0, 7);
+  };
+
+  const startYM = toNYYearMonth(startDate);
+  const endYM = toNYYearMonth(endDate || new Date());
+  if (!startYM || !endYM) return;
+
+  const [sY, sM] = startYM.split('-').map(Number);
+  const [eY, eM] = endYM.split('-').map(Number);
+  if (!sY || !sM || !eY || !eM) return;
+
+  let y = sY;
+  let m = sM;
+  let count = 0;
+  while ((y < eY || (y === eY && m <= eM)) && count < 120) {
+    const ym = `${y}-${String(m).padStart(2, '0')}`;
+    await recordDeletedBillingCycle(tenantId, `${ym}-01`, 'Rent Charge', companyId);
+    m += 1;
+    if (m > 12) {
+      m = 1;
+      y += 1;
+    }
+    count += 1;
+  }
+}
+
+/**
  * Removes any cycle suppression marker if an invoice is restored from Restore Bin.
  */
 export async function removeDeletedBillingCycle(

@@ -282,20 +282,7 @@ class ReportRepository {
             })
             : [];
         const leaseTenantMap = new Map(leaseTenants.map((t) => [t.id, t]));
-        // Auto-clean orphaned active leases whose tenant was deleted or soft-deleted
-        const orphanedLeaseIds = [...rawUnits, ...summaryUnits]
-            .flatMap((u) => u.leases || [])
-            .filter((l) => l.status === 'Active' && (!l.tenantId || !leaseTenantMap.has(l.tenantId)))
-            .map((l) => l.id);
-        if (orphanedLeaseIds.length > 0) {
-            await database_1.default.lease
-                .updateMany({
-                where: { id: { in: Array.from(new Set(orphanedLeaseIds)) } },
-                data: { status: 'Ended' },
-            })
-                .catch(() => { });
-        }
-        const ghostOccupiedUnitIds = [];
+        // Read-only report: do not mutate lease statuses when opening Rent Roll.
         const units = rawUnits.map((u) => {
             const validTenants = (u.tenants || []).filter((t) => t && t.status === 'Active' && !softDeleted.tenants.includes(t.id));
             const validLeases = (u.leases || [])
@@ -306,9 +293,6 @@ class ReportRepository {
             }));
             const activeLease = validLeases.find((l) => l.status === 'Active') || null;
             const hasRealOccupant = Boolean(activeLease) || (u.status === 'Occupied' && validTenants.length > 0);
-            if (u.status === 'Occupied' && !hasRealOccupant) {
-                ghostOccupiedUnitIds.push(u.id);
-            }
             return {
                 ...u,
                 status: hasRealOccupant ? 'Occupied' : (u.status === 'Occupied' ? 'Vacant' : u.status),
@@ -316,14 +300,6 @@ class ReportRepository {
                 leases: validLeases,
             };
         });
-        if (ghostOccupiedUnitIds.length > 0) {
-            await database_1.default.unit
-                .updateMany({
-                where: { id: { in: Array.from(new Set(ghostOccupiedUnitIds)) } },
-                data: { status: 'Vacant' },
-            })
-                .catch(() => { });
-        }
         let totalMonthlyRent = 0;
         let totalPotentialRent = 0;
         let totalVacancyLoss = 0;

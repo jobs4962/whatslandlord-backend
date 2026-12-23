@@ -890,6 +890,8 @@ class RestoreBinController {
                             unitId: restoredUnitId,
                         },
                     });
+                    // Skip all months while tenant was Inactive (through the reactivation month) so billing resumes next month
+                    await (0, restoreBinFilter_1.recordDeletedBillingCycleRange)(entityId, item.deletedAt || item.createdAt || new Date(), new Date(), item.companyId || companyId || null);
                 }
                 else {
                     const resolvedFirstName = entityData.firstName || item.title?.split(' ')[0] || 'Tenant';

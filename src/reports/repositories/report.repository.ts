@@ -308,23 +308,7 @@ export class ReportRepository {
       : [];
     const leaseTenantMap = new Map(leaseTenants.map((t) => [t.id, t]));
 
-    // Auto-clean orphaned active leases whose tenant was deleted or soft-deleted
-    const orphanedLeaseIds = [...rawUnits, ...summaryUnits]
-      .flatMap((u: any) => u.leases || [])
-      .filter((l: any) => l.status === 'Active' && (!l.tenantId || !leaseTenantMap.has(l.tenantId)))
-      .map((l: any) => l.id);
-
-    if (orphanedLeaseIds.length > 0) {
-      await prisma.lease
-        .updateMany({
-          where: { id: { in: Array.from(new Set(orphanedLeaseIds)) } },
-          data: { status: 'Ended' },
-        })
-        .catch(() => {});
-    }
-
-    const ghostOccupiedUnitIds: string[] = [];
-
+    // Read-only report: do not mutate lease statuses when opening Rent Roll.
     const units = rawUnits.map((u: any) => {
       const validTenants = (u.tenants || []).filter(
         (t: any) => t && t.status === 'Active' && !softDeleted.tenants.includes(t.id)
@@ -339,10 +323,6 @@ export class ReportRepository {
       const activeLease = validLeases.find((l: any) => l.status === 'Active') || null;
       const hasRealOccupant = Boolean(activeLease) || (u.status === 'Occupied' && validTenants.length > 0);
 
-      if (u.status === 'Occupied' && !hasRealOccupant) {
-        ghostOccupiedUnitIds.push(u.id);
-      }
-
       return {
         ...u,
         status: hasRealOccupant ? 'Occupied' : (u.status === 'Occupied' ? 'Vacant' : u.status),
@@ -350,15 +330,6 @@ export class ReportRepository {
         leases: validLeases,
       };
     });
-
-    if (ghostOccupiedUnitIds.length > 0) {
-      await prisma.unit
-        .updateMany({
-          where: { id: { in: Array.from(new Set(ghostOccupiedUnitIds)) } },
-          data: { status: 'Vacant' },
-        })
-        .catch(() => {});
-    }
 
     let totalMonthlyRent = 0;
     let totalPotentialRent = 0;
