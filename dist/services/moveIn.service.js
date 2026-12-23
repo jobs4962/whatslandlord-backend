@@ -275,12 +275,13 @@ class MoveInService {
                 const tenantName = lease.tenant ? `${lease.tenant.firstName || ''} ${lease.tenant.lastName || ''}`.trim() : 'Resident';
                 const propertyName = lease.property?.name || moveIn.unit?.property?.name || 'Property';
                 const unitNumber = lease.unit?.unitNumber || moveIn.unit?.unitNumber ? `Unit ${lease.unit?.unitNumber || moveIn.unit?.unitNumber}` : 'Unit';
-                // Check if invoice for this tenant, property and cycle dueDate already exists
+                const billingYearMonth = dueDateStr.slice(0, 7);
+                // Deduplicate by YYYY-MM (matching cron auto-billing) so the same month never gets two rent invoices
                 const existingInvoice = await tx.invoice.findFirst({
                     where: {
                         tenantId: lease.tenantId,
                         propertyId: lease.propertyId,
-                        dueDate: dueDateStr,
+                        dueDate: { startsWith: billingYearMonth },
                         lineItems: { contains: 'Rent' },
                     },
                 });
