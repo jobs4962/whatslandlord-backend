@@ -606,7 +606,7 @@ class PaymentService {
         let propertyId = data.propertyId;
         let unitId = data.unitId;
         let leaseId = data.leaseId;
-        // 1. Verify tenant exists (strictly isolated to companyId)
+        // 1. Verify tenant exists (strictly isolated to companyId — never fall back to a random tenant)
         let tenant = null;
         if (data.userRole === 'Tenant' && data.userEmail) {
             if (!data.gatewayVerified) {
@@ -614,28 +614,51 @@ class PaymentService {
             }
             tenant = await database_1.default.tenant.findFirst({
                 where: {
-                    email: data.userEmail,
+                    email: String(data.userEmail).trim(),
                     ...(data.companyId ? { companyId: data.companyId } : {}),
                 },
                 include: { unit: true },
             });
+            if (!tenant) {
+                throw new appError_1.AppError('Tenant account not found for this payment.', 404, 'TENANT_NOT_FOUND');
+            }
+        }
+        if (!tenant && !tenantId) {
+            const hintInvoiceId = data.invoiceAllocations?.[0]?.invoiceId ||
+                data.invoiceIds?.[0] ||
+                data.invoiceId;
+            if (hintInvoiceId) {
+                const hintInv = await database_1.default.invoice.findFirst({
+                    where: {
+                        id: String(hintInvoiceId),
+                        ...(data.companyId ? { companyId: data.companyId } : {}),
+                    },
+                    select: { tenantId: true },
+                });
+                if (hintInv?.tenantId)
+                    tenantId = hintInv.tenantId;
+            }
         }
         if (tenant) {
             tenantId = tenant.id;
         }
         else if (tenantId) {
-            tenant = await database_1.default.tenant.findUnique({ where: { id: tenantId } });
+            tenant = await database_1.default.tenant.findFirst({
+                where: {
+                    id: tenantId,
+                    ...(data.companyId ? { companyId: data.companyId } : {}),
+                },
+                include: { unit: true },
+            });
         }
-        if (!tenant && !tenantId) {
-            tenant = await database_1.default.tenant.findFirst({ where: data.companyId ? { companyId: data.companyId } : {} });
+        if (!tenant) {
+            throw new appError_1.AppError('Cannot process payment: Valid Tenant is required.', 400, 'TENANT_REQUIRED');
         }
-        if (tenant) {
-            tenantId = tenant.id;
-            if (!unitId && tenant.unitId) {
-                unitId = tenant.unitId;
-            }
+        tenantId = tenant.id;
+        if (!unitId && tenant.unitId) {
+            unitId = tenant.unitId;
         }
-        // 2. Look for existing lease for tenant or unit
+        // 2. Look for existing lease for this tenant
         if (tenantId) {
             const lease = await database_1.default.lease.findFirst({
                 where: { tenantId },
@@ -647,41 +670,36 @@ class PaymentService {
                 unitId = lease.unitId;
             }
         }
-        if (!leaseId && unitId) {
+        if (!leaseId && unitId && tenantId) {
             const unitLease = await database_1.default.lease.findFirst({
-                where: { unitId },
+                where: { unitId, tenantId },
                 orderBy: { startDate: 'desc' },
             });
             if (unitLease) {
                 leaseId = unitLease.id;
                 propertyId = unitLease.propertyId;
-                if (!tenantId)
-                    tenantId = unitLease.tenantId;
             }
         }
-        // 3. Ensure unitId points to a REAL Unit record within the same company
-        let unit = unitId ? await database_1.default.unit.findUnique({ where: { id: unitId } }) : null;
-        if (!unit && propertyId) {
-            unit = await database_1.default.unit.findFirst({ where: { propertyId } });
-        }
-        if (!unit && data.companyId) {
-            unit = await database_1.default.unit.findFirst({ where: { property: { companyId: data.companyId } } });
-        }
+        // 3. Ensure unitId points to a REAL Unit record (no random company-wide fallback)
+        const unit = unitId ? await database_1.default.unit.findUnique({ where: { id: unitId } }) : null;
         if (unit) {
             unitId = unit.id;
             if (!propertyId)
                 propertyId = unit.propertyId;
         }
-        // 4. Ensure propertyId points to a REAL Property record
+        else {
+            unitId = undefined;
+        }
+        // 4. Ensure propertyId points to a REAL Property record (no random company-wide fallback)
         let property = propertyId ? await database_1.default.property.findUnique({ where: { id: propertyId } }) : null;
         if (!property && unit?.propertyId) {
             property = await database_1.default.property.findUnique({ where: { id: unit.propertyId } });
         }
-        if (!property) {
-            property = await database_1.default.property.findFirst({ where: data.companyId ? { companyId: data.companyId } : {} });
-        }
         if (property) {
             propertyId = property.id;
+        }
+        else {
+            propertyId = undefined;
         }
         // 5. If still no lease, create a valid lease with guaranteed existing foreign keys
         if (!leaseId && tenantId && propertyId && unitId) {

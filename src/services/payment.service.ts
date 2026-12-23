@@ -706,7 +706,7 @@ export class PaymentService {
     let unitId = data.unitId;
     let leaseId = data.leaseId;
 
-    // 1. Verify tenant exists (strictly isolated to companyId)
+    // 1. Verify tenant exists (strictly isolated to companyId — never fall back to a random tenant)
     let tenant = null;
     if (data.userRole === 'Tenant' && data.userEmail) {
       if (!data.gatewayVerified) {
@@ -718,31 +718,55 @@ export class PaymentService {
       }
       tenant = await prisma.tenant.findFirst({
         where: {
-          email: data.userEmail,
+          email: String(data.userEmail).trim(),
+          ...(data.companyId ? { companyId: data.companyId } : {}),
+        },
+        include: { unit: true },
+      });
+      if (!tenant) {
+        throw new AppError('Tenant account not found for this payment.', 404, 'TENANT_NOT_FOUND');
+      }
+    }
+
+    if (!tenant && !tenantId) {
+      const hintInvoiceId =
+        data.invoiceAllocations?.[0]?.invoiceId ||
+        data.invoiceIds?.[0] ||
+        data.invoiceId;
+      if (hintInvoiceId) {
+        const hintInv = await prisma.invoice.findFirst({
+          where: {
+            id: String(hintInvoiceId),
+            ...(data.companyId ? { companyId: data.companyId } : {}),
+          },
+          select: { tenantId: true },
+        });
+        if (hintInv?.tenantId) tenantId = hintInv.tenantId;
+      }
+    }
+
+    if (tenant) {
+      tenantId = tenant.id;
+    } else if (tenantId) {
+      tenant = await prisma.tenant.findFirst({
+        where: {
+          id: tenantId,
           ...(data.companyId ? { companyId: data.companyId } : {}),
         },
         include: { unit: true },
       });
     }
 
-    if (tenant) {
-      tenantId = tenant.id;
-    } else if (tenantId) {
-      tenant = await prisma.tenant.findUnique({ where: { id: tenantId } });
+    if (!tenant) {
+      throw new AppError('Cannot process payment: Valid Tenant is required.', 400, 'TENANT_REQUIRED');
     }
 
-    if (!tenant && !tenantId) {
-      tenant = await prisma.tenant.findFirst({ where: data.companyId ? { companyId: data.companyId } : {} });
+    tenantId = tenant.id;
+    if (!unitId && tenant.unitId) {
+      unitId = tenant.unitId;
     }
 
-    if (tenant) {
-      tenantId = tenant.id;
-      if (!unitId && tenant.unitId) {
-        unitId = tenant.unitId;
-      }
-    }
-
-    // 2. Look for existing lease for tenant or unit
+    // 2. Look for existing lease for this tenant
     if (tenantId) {
       const lease = await prisma.lease.findFirst({
         where: { tenantId },
@@ -755,41 +779,35 @@ export class PaymentService {
       }
     }
 
-    if (!leaseId && unitId) {
+    if (!leaseId && unitId && tenantId) {
       const unitLease = await prisma.lease.findFirst({
-        where: { unitId },
+        where: { unitId, tenantId },
         orderBy: { startDate: 'desc' },
       });
       if (unitLease) {
         leaseId = unitLease.id;
         propertyId = unitLease.propertyId;
-        if (!tenantId) tenantId = unitLease.tenantId;
       }
     }
 
-    // 3. Ensure unitId points to a REAL Unit record within the same company
-    let unit = unitId ? await prisma.unit.findUnique({ where: { id: unitId } }) : null;
-    if (!unit && propertyId) {
-      unit = await prisma.unit.findFirst({ where: { propertyId } });
-    }
-    if (!unit && data.companyId) {
-      unit = await prisma.unit.findFirst({ where: { property: { companyId: data.companyId } } });
-    }
+    // 3. Ensure unitId points to a REAL Unit record (no random company-wide fallback)
+    const unit = unitId ? await prisma.unit.findUnique({ where: { id: unitId } }) : null;
     if (unit) {
       unitId = unit.id;
       if (!propertyId) propertyId = unit.propertyId;
+    } else {
+      unitId = undefined;
     }
 
-    // 4. Ensure propertyId points to a REAL Property record
+    // 4. Ensure propertyId points to a REAL Property record (no random company-wide fallback)
     let property = propertyId ? await prisma.property.findUnique({ where: { id: propertyId } }) : null;
     if (!property && unit?.propertyId) {
       property = await prisma.property.findUnique({ where: { id: unit.propertyId } });
     }
-    if (!property) {
-      property = await prisma.property.findFirst({ where: data.companyId ? { companyId: data.companyId } : {} });
-    }
     if (property) {
       propertyId = property.id;
+    } else {
+      propertyId = undefined;
     }
 
     // 5. If still no lease, create a valid lease with guaranteed existing foreign keys
