@@ -106,10 +106,15 @@ async function generateInvoicesForLeaseRecord(lease, today, softDeleted, suppres
     const currentYearMonth = today.toISOString().slice(0, 7);
     // Verify today is not past lease end date
     const limitDate = today < end ? today : end;
-    // Batch fetch existing rent invoices for this tenant to avoid connection pool exhaustion
+    // Batch fetch existing rent invoices for this tenant + property/unit so another unit's history never blocks this lease
+    const rawUnitNum = String(lease.unit?.unitNumber || '').trim();
+    const cleanUnitNum = rawUnitNum.replace(/^unit\s+/i, '').trim();
+    const unitVariants = Array.from(new Set([rawUnitNum, cleanUnitNum, cleanUnitNum ? `Unit ${cleanUnitNum}` : ''].filter(Boolean)));
     const existingInvoices = await database_1.default.invoice.findMany({
         where: {
             tenantId: lease.tenantId,
+            ...(lease.propertyId ? { propertyId: lease.propertyId } : {}),
+            ...(unitVariants.length > 0 ? { unitNumber: { in: unitVariants } } : {}),
             lineItems: {
                 contains: 'Rent',
             },

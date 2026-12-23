@@ -258,13 +258,14 @@ class MoveInService {
                     },
                 });
             }
-            // 4. Update Tenant status to Active and assign unit
+            // 4. Update Tenant status to Active, assign unit, and clear any stale invoiceStartDate from a prior unit
             if (moveIn.lease?.tenantId) {
                 await tx.tenant.update({
                     where: { id: moveIn.lease.tenantId },
                     data: {
                         status: 'Active',
                         unitId: moveIn.unitId,
+                        invoiceStartDate: null,
                     },
                 });
             }

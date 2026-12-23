@@ -20,18 +20,6 @@ class LeaseController {
             next(error);
         }
     }
-    async getById(req, res, next) {
-        try {
-            const companyId = req.user?.companyId;
-            const lease = await lease_service_1.leaseService.getLeaseById(req.params.id, companyId);
-            if (!lease)
-                throw new appError_1.AppError('Lease not found.', 404, 'NOT_FOUND');
-            return (0, apiResponse_1.sendSuccess)({ res, data: lease });
-        }
-        catch (error) {
-            next(error);
-        }
-    }
     async create(req, res, next) {
         try {
             const companyId = req.user?.companyId;
