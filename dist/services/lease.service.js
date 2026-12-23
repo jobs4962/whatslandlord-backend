@@ -69,6 +69,28 @@ class LeaseService {
             throw err;
         }
     }
+    async getLeaseById(id, companyId) {
+        const lease = await database_1.default.lease.findFirst({
+            where: {
+                id,
+                ...(companyId ? { companyId } : {}),
+            },
+            include: {
+                tenant: true,
+                property: true,
+                unit: true,
+            },
+        });
+        if (!lease)
+            return null;
+        const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(companyId);
+        if ((lease.propertyId && (softDeleted.properties.has(lease.propertyId) || softDeleted.inactiveProperties.has(lease.propertyId))) ||
+            (lease.unitId && softDeleted.units.has(lease.unitId)) ||
+            (lease.tenantId && softDeleted.tenants.has(lease.tenantId))) {
+            return null;
+        }
+        return lease;
+    }
     async createLease(data) {
         const createdLease = await database_1.default.$transaction(async (tx) => {
             const leaseStatus = data.status || 'Pending_Move_In';
