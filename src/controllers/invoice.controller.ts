@@ -321,8 +321,9 @@ class InvoiceController {
     try {
       const id = req.params.id as string;
       const { tone } = req.body;
-      const invoice = await prisma.invoice.findUnique({
-        where: { id },
+      const companyId = req.user?.companyId;
+      const invoice = await prisma.invoice.findFirst({
+        where: companyId ? { id, companyId } : { id },
         include: { tenant: true },
       });
 
@@ -415,8 +416,9 @@ Keep the message under 80 words. Include clear call to action to pay via tenant 
     try {
       const id = req.params.id as string;
       const { reminderText, tone } = req.body;
-      const invoice = await prisma.invoice.findUnique({
-        where: { id },
+      const companyId = req.user?.companyId;
+      const invoice = await prisma.invoice.findFirst({
+        where: companyId ? { id, companyId } : { id },
       });
 
       if (!invoice) throw new Error('Invoice not found.');
