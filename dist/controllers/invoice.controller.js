@@ -295,8 +295,9 @@ class InvoiceController {
         try {
             const id = req.params.id;
             const { tone } = req.body;
-            const invoice = await database_1.default.invoice.findUnique({
-                where: { id },
+            const companyId = req.user?.companyId;
+            const invoice = await database_1.default.invoice.findFirst({
+                where: companyId ? { id, companyId } : { id },
                 include: { tenant: true },
             });
             if (!invoice)
@@ -384,8 +385,9 @@ Keep the message under 80 words. Include clear call to action to pay via tenant 
         try {
             const id = req.params.id;
             const { reminderText, tone } = req.body;
-            const invoice = await database_1.default.invoice.findUnique({
-                where: { id },
+            const companyId = req.user?.companyId;
+            const invoice = await database_1.default.invoice.findFirst({
+                where: companyId ? { id, companyId } : { id },
             });
             if (!invoice)
                 throw new Error('Invoice not found.');
