@@ -75,7 +75,10 @@ function parseDateUTC(dateStr) {
 async function generateAutoInvoices() {
     try {
         const today = getNewYorkDate();
-        const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)();
+        const [softDeleted, suppressedBillingMonthsMap] = await Promise.all([
+            (0, restoreBinFilter_1.getSoftDeletedSets)(),
+            (0, restoreBinFilter_1.getSuppressedBillingMonthsMap)(),
+        ]);
         // Fetch active leases that have already started
         const activeLeases = await database_1.default.lease.findMany({
             where: {
@@ -139,10 +142,15 @@ async function generateAutoInvoices() {
                     dueDate: true,
                 },
             });
-            // Deduplicate by YYYY-MM so a month never gets two rent invoices (e.g. 1st vs 10th/15th)
+            // Deduplicate by YYYY-MM so a month never gets two rent invoices (e.g. 1st vs 10th/15th),
+            // and never regenerate months sitting in Restore Bin or permanently purged
             const existingYearMonths = new Set(existingInvoices
                 .map((i) => String(i.dueDate || '').slice(0, 7))
                 .filter(Boolean));
+            const suppressedMonths = suppressedBillingMonthsMap.get(lease.tenantId);
+            if (suppressedMonths) {
+                suppressedMonths.forEach((ym) => existingYearMonths.add(ym));
+            }
             let elapsedMonths = 0;
             let currentBillingDate = new Date(start.getTime());
             while (currentBillingDate <= limitDate) {
@@ -209,6 +217,7 @@ async function generateAutoLateFees() {
     try {
         const today = getNewYorkDate();
         const todayStr = today.toISOString().split('T')[0];
+        const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)();
         // Pre-fetch company late fee settings
         const companies = await database_1.default.company.findMany();
         const companySettingsMap = new Map();
@@ -239,6 +248,20 @@ async function generateAutoLateFees() {
         });
         for (const inv of unpaidInvoices) {
             if (!inv.dueDate)
+                continue;
+            if (softDeleted.invoices.has(inv.id))
+                continue;
+            if (inv.tenantId && softDeleted.tenants.has(inv.tenantId))
+                continue;
+            const resolvedPropertyId = inv.propertyId || inv.tenant?.unit?.propertyId || null;
+            if (resolvedPropertyId &&
+                (softDeleted.properties.has(resolvedPropertyId) ||
+                    softDeleted.inactiveProperties.has(resolvedPropertyId))) {
+                continue;
+            }
+            if (inv.tenant?.unitId && softDeleted.units.has(inv.tenant.unitId))
+                continue;
+            if ((0, restoreBinFilter_1.isDeletedUnitRecord)(softDeleted, resolvedPropertyId, inv.unitNumber))
                 continue;
             const companyConfig = (inv.companyId && companySettingsMap.get(inv.companyId)) || {
                 graceDays: 10,

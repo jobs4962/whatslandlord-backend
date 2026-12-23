@@ -274,6 +274,14 @@ class InvoiceController {
             if (companyId && !existing) {
                 throw new Error('Invoice not found.');
             }
+            if (existing) {
+                const binRows = (await database_1.default
+                    .$queryRawUnsafe(`SELECT id FROM restore_bin WHERE entityType = 'Invoice' AND entityId = ? LIMIT 1`, id)
+                    .catch(() => []));
+                if (!binRows || binRows.length === 0) {
+                    await (0, restoreBinFilter_1.recordDeletedBillingCycle)(existing.tenantId, existing.dueDate, existing.lineItems, existing.companyId);
+                }
+            }
             await (0, invoiceReconciliation_service_1.ensurePaymentAllocationsTable)();
             await (0, invoiceReconciliation_service_1.deleteAllocationsForInvoice)(database_1.default, id);
             await database_1.default.invoice.delete({ where: { id } });

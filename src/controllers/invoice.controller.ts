@@ -7,7 +7,11 @@ import { env } from '../config/env';
 import { createNotification } from '../services/notification.helper';
 import { emailService } from '../services/email.service';
 import { getNewYorkDateStr } from '../services/billingAutomation.service';
-import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter';
+import {
+  getSoftDeletedSets,
+  isDeletedUnitRecord,
+  recordDeletedBillingCycle,
+} from '../utils/restoreBinFilter';
 import {
   ensurePaymentAllocationsTable,
   deleteAllocationsForInvoice,
@@ -284,6 +288,23 @@ class InvoiceController {
       });
       if (companyId && !existing) {
         throw new Error('Invoice not found.');
+      }
+
+      if (existing) {
+        const binRows = (await prisma
+          .$queryRawUnsafe<any[]>(
+            `SELECT id FROM restore_bin WHERE entityType = 'Invoice' AND entityId = ? LIMIT 1`,
+            id
+          )
+          .catch(() => [])) as any[];
+        if (!binRows || binRows.length === 0) {
+          await recordDeletedBillingCycle(
+            existing.tenantId,
+            existing.dueDate,
+            existing.lineItems,
+            existing.companyId
+          );
+        }
       }
 
       await ensurePaymentAllocationsTable();

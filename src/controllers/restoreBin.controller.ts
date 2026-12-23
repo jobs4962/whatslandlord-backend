@@ -4,7 +4,13 @@ import { sendSuccess } from '../utils/apiResponse';
 import { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import { AppError } from '../utils/appError';
 import { v4 as uuidv4 } from 'uuid';
-import { getSoftDeletedSets, isDeletedUnitRecord, SoftDeletedSets } from '../utils/restoreBinFilter';
+import {
+  getSoftDeletedSets,
+  isDeletedUnitRecord,
+  SoftDeletedSets,
+  recordDeletedBillingCycle,
+  removeDeletedBillingCycle,
+} from '../utils/restoreBinFilter';
 import {
   purgeLeasePermanently,
   purgeOwnerPermanently,
@@ -1334,6 +1340,7 @@ export class RestoreBinController {
             console.error('Failed to recreate restored invoice in DB:', err);
           });
         }
+        await removeDeletedBillingCycle(tenantId, entityData.dueDate);
       } else if (entityType === 'Vendor') {
         const existing = await prisma.vendor.findUnique({ where: { id: entityId } }).catch(() => null);
         if (existing) {
@@ -1601,6 +1608,21 @@ export class RestoreBinController {
       snapshot = typeof item.data === 'string' ? JSON.parse(item.data) : item.data || {};
     } catch {
       snapshot = {};
+    }
+
+    if (entityType === 'Invoice') {
+      const existingInv = await prisma.invoice
+        .findUnique({
+          where: { id: entityId },
+          select: { tenantId: true, dueDate: true, lineItems: true, companyId: true },
+        })
+        .catch(() => null);
+      await recordDeletedBillingCycle(
+        existingInv?.tenantId || snapshot.tenantId || snapshot.tenant?.id,
+        existingInv?.dueDate || snapshot.dueDate,
+        existingInv?.lineItems ?? snapshot.lineItems,
+        existingInv?.companyId || item.companyId || snapshot.companyId
+      );
     }
 
     await prisma.$transaction(

@@ -1220,6 +1220,7 @@ class RestoreBinController {
                         console.error('Failed to recreate restored invoice in DB:', err);
                     });
                 }
+                await (0, restoreBinFilter_1.removeDeletedBillingCycle)(tenantId, entityData.dueDate);
             }
             else if (entityType === 'Vendor') {
                 const existing = await database_1.default.vendor.findUnique({ where: { id: entityId } }).catch(() => null);
@@ -1471,6 +1472,15 @@ class RestoreBinController {
         }
         catch {
             snapshot = {};
+        }
+        if (entityType === 'Invoice') {
+            const existingInv = await database_1.default.invoice
+                .findUnique({
+                where: { id: entityId },
+                select: { tenantId: true, dueDate: true, lineItems: true, companyId: true },
+            })
+                .catch(() => null);
+            await (0, restoreBinFilter_1.recordDeletedBillingCycle)(existingInv?.tenantId || snapshot.tenantId || snapshot.tenant?.id, existingInv?.dueDate || snapshot.dueDate, existingInv?.lineItems ?? snapshot.lineItems, existingInv?.companyId || item.companyId || snapshot.companyId);
         }
         await database_1.default.$transaction(async (tx) => {
             if (entityType === 'Property') {

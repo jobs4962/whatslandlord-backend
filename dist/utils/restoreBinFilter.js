@@ -5,6 +5,13 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.isDeletedUnitRecord = isDeletedUnitRecord;
 exports.getSoftDeletedSets = getSoftDeletedSets;
+exports.ensureDeletedBillingCyclesTable = ensureDeletedBillingCyclesTable;
+exports.isRentInvoiceLineItems = isRentInvoiceLineItems;
+exports.extractBillingYearMonth = extractBillingYearMonth;
+exports.recordDeletedBillingCycle = recordDeletedBillingCycle;
+exports.removeDeletedBillingCycle = removeDeletedBillingCycle;
+exports.getSuppressedBillingMonthsMap = getSuppressedBillingMonthsMap;
+const uuid_1 = require("uuid");
 const database_1 = __importDefault(require("../config/database"));
 const cleanUnitNum = (val) => String(val || '').replace(/^unit\s+/i, '').toLowerCase().trim();
 function isDeletedUnitRecord(sets, propertyId, unitNumber) {
@@ -94,4 +101,129 @@ async function getSoftDeletedSets(companyId) {
         // ignore safely
     }
     return sets;
+}
+let deletedBillingCyclesTableEnsured = false;
+/**
+ * Ensures the deleted_billing_cycles table exists without requiring manual Prisma migrations.
+ * Must always be called OUTSIDE an active Prisma $transaction (MySQL commits implicitly on DDL).
+ */
+async function ensureDeletedBillingCyclesTable() {
+    if (deletedBillingCyclesTableEnsured)
+        return;
+    try {
+        await database_1.default.$executeRawUnsafe(`
+      CREATE TABLE IF NOT EXISTS deleted_billing_cycles (
+        id VARCHAR(191) NOT NULL PRIMARY KEY,
+        tenantId VARCHAR(191) NOT NULL,
+        billingYearMonth VARCHAR(7) NOT NULL,
+        companyId VARCHAR(191) NULL,
+        createdAt DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+        UNIQUE KEY uniq_dbc_tenant_month (tenantId, billingYearMonth),
+        INDEX idx_dbc_tenant (tenantId),
+        INDEX idx_dbc_company (companyId)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+    `);
+        deletedBillingCyclesTableEnsured = true;
+    }
+    catch (err) {
+        console.warn('[DeletedBillingCycles] Failed to ensure table:', err?.message || err);
+    }
+}
+function isRentInvoiceLineItems(lineItems) {
+    if (!lineItems)
+        return false;
+    const raw = typeof lineItems === 'string' ? lineItems : JSON.stringify(lineItems);
+    return raw.toLowerCase().includes('rent');
+}
+function extractBillingYearMonth(dueDate) {
+    if (!dueDate)
+        return '';
+    const str = String(dueDate).trim();
+    if (/^\d{4}-\d{2}/.test(str))
+        return str.slice(0, 7);
+    const dt = new Date(str);
+    return isNaN(dt.getTime()) ? '' : dt.toISOString().slice(0, 7);
+}
+/**
+ * Records a permanently deleted rent invoice's tenantId + YYYY-MM cycle so auto-billing
+ * never recreates an intentionally purged billing month.
+ */
+async function recordDeletedBillingCycle(tenantId, dueDate, lineItems, companyId) {
+    if (!tenantId || tenantId === 'default' || !isRentInvoiceLineItems(lineItems))
+        return;
+    const yearMonth = extractBillingYearMonth(dueDate);
+    if (!yearMonth)
+        return;
+    await ensureDeletedBillingCyclesTable();
+    try {
+        await database_1.default.$executeRawUnsafe(`INSERT IGNORE INTO deleted_billing_cycles (id, tenantId, billingYearMonth, companyId)
+       VALUES (?, ?, ?, ?)`, (0, uuid_1.v4)(), String(tenantId), yearMonth, companyId ? String(companyId) : null);
+    }
+    catch (err) {
+        console.warn('[DeletedBillingCycles] Failed to record deleted cycle:', err?.message || err);
+    }
+}
+/**
+ * Removes any cycle suppression marker if an invoice is restored from Restore Bin.
+ */
+async function removeDeletedBillingCycle(tenantId, dueDate) {
+    if (!tenantId)
+        return;
+    const yearMonth = extractBillingYearMonth(dueDate);
+    if (!yearMonth)
+        return;
+    await ensureDeletedBillingCyclesTable();
+    try {
+        await database_1.default.$executeRawUnsafe(`DELETE FROM deleted_billing_cycles WHERE tenantId = ? AND billingYearMonth = ?`, String(tenantId), yearMonth);
+    }
+    catch {
+        // ignore safely
+    }
+}
+/**
+ * Returns a map of tenantId -> Set<YYYY-MM> for rent invoices currently sitting in Restore Bin
+ * or permanently deleted, so auto-billing skips both states without touching future months.
+ */
+async function getSuppressedBillingMonthsMap() {
+    const map = new Map();
+    const addMonth = (tenantId, yearMonth) => {
+        if (!tenantId || !yearMonth)
+            return;
+        let set = map.get(tenantId);
+        if (!set) {
+            set = new Set();
+            map.set(tenantId, set);
+        }
+        set.add(yearMonth);
+    };
+    await ensureDeletedBillingCyclesTable();
+    try {
+        const rows = await database_1.default.$queryRawUnsafe(`SELECT tenantId, billingYearMonth FROM deleted_billing_cycles`);
+        for (const r of rows || []) {
+            addMonth(String(r.tenantId || ''), String(r.billingYearMonth || ''));
+        }
+    }
+    catch {
+        // ignore safely
+    }
+    try {
+        const binInvoices = await database_1.default.$queryRawUnsafe(`SELECT data FROM restore_bin WHERE entityType = 'Invoice'`);
+        for (const row of binInvoices || []) {
+            let parsed = {};
+            try {
+                parsed = typeof row.data === 'string' ? JSON.parse(row.data) : row.data || {};
+            }
+            catch {
+                parsed = {};
+            }
+            const tId = String(parsed.tenantId || parsed.tenant?.id || '');
+            if (tId && isRentInvoiceLineItems(parsed.lineItems)) {
+                addMonth(tId, extractBillingYearMonth(parsed.dueDate));
+            }
+        }
+    }
+    catch {
+        // ignore safely
+    }
+    return map;
 }

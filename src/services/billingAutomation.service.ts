@@ -1,6 +1,10 @@
 import prisma from '../config/database';
 import { emailService } from './email.service';
-import { getSoftDeletedSets } from '../utils/restoreBinFilter';
+import {
+  getSoftDeletedSets,
+  isDeletedUnitRecord,
+  getSuppressedBillingMonthsMap,
+} from '../utils/restoreBinFilter';
 
 // Helper function to get YYYY-MM-DD in America/New_York timezone
 export function getNewYorkDateStr(input?: Date | string): string {
@@ -81,7 +85,10 @@ export function parseDateUTC(dateStr: string): Date | null {
 export async function generateAutoInvoices() {
   try {
     const today = getNewYorkDate();
-    const softDeleted = await getSoftDeletedSets();
+    const [softDeleted, suppressedBillingMonthsMap] = await Promise.all([
+      getSoftDeletedSets(),
+      getSuppressedBillingMonthsMap(),
+    ]);
 
     // Fetch active leases that have already started
     const activeLeases = await prisma.lease.findMany({
@@ -152,12 +159,17 @@ export async function generateAutoInvoices() {
           dueDate: true,
         },
       });
-      // Deduplicate by YYYY-MM so a month never gets two rent invoices (e.g. 1st vs 10th/15th)
+      // Deduplicate by YYYY-MM so a month never gets two rent invoices (e.g. 1st vs 10th/15th),
+      // and never regenerate months sitting in Restore Bin or permanently purged
       const existingYearMonths = new Set(
         existingInvoices
           .map((i: any) => String(i.dueDate || '').slice(0, 7))
           .filter(Boolean)
       );
+      const suppressedMonths = suppressedBillingMonthsMap.get(lease.tenantId);
+      if (suppressedMonths) {
+        suppressedMonths.forEach((ym) => existingYearMonths.add(ym));
+      }
 
       let elapsedMonths = 0;
       let currentBillingDate = new Date(start.getTime());
@@ -231,6 +243,7 @@ export async function generateAutoLateFees() {
   try {
     const today = getNewYorkDate();
     const todayStr = today.toISOString().split('T')[0];
+    const softDeleted = await getSoftDeletedSets();
 
     // Pre-fetch company late fee settings
     const companies = await prisma.company.findMany();
@@ -264,6 +277,18 @@ export async function generateAutoLateFees() {
 
     for (const inv of unpaidInvoices) {
       if (!inv.dueDate) continue;
+      if (softDeleted.invoices.has(inv.id)) continue;
+      if (inv.tenantId && softDeleted.tenants.has(inv.tenantId)) continue;
+      const resolvedPropertyId = inv.propertyId || inv.tenant?.unit?.propertyId || null;
+      if (
+        resolvedPropertyId &&
+        (softDeleted.properties.has(resolvedPropertyId) ||
+          softDeleted.inactiveProperties.has(resolvedPropertyId))
+      ) {
+        continue;
+      }
+      if (inv.tenant?.unitId && softDeleted.units.has(inv.tenant.unitId)) continue;
+      if (isDeletedUnitRecord(softDeleted, resolvedPropertyId, inv.unitNumber)) continue;
 
       const companyConfig = (inv.companyId && companySettingsMap.get(inv.companyId)) || {
         graceDays: 10,
