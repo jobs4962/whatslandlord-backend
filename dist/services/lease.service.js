@@ -9,6 +9,7 @@ const auditHelper_1 = require("../utils/auditHelper");
 const appError_1 = require("../utils/appError");
 const restoreBinFilter_1 = require("../utils/restoreBinFilter");
 const permanentDeleteHelper_1 = require("../utils/permanentDeleteHelper");
+const billingAutomation_service_1 = require("./billingAutomation.service");
 class LeaseService {
     async getAllLeases(companyId) {
         if (!companyId)
@@ -69,7 +70,7 @@ class LeaseService {
         }
     }
     async createLease(data) {
-        return database_1.default.$transaction(async (tx) => {
+        const createdLease = await database_1.default.$transaction(async (tx) => {
             const leaseStatus = data.status || 'Pending_Move_In';
             const moveInStatus = (leaseStatus === 'Active' || data.moveInStatus === 'COMPLETED') ? 'COMPLETED' : 'SCHEDULED';
             const completedDate = moveInStatus === 'COMPLETED' ? new Date() : null;
@@ -129,6 +130,10 @@ class LeaseService {
             maxWait: 10000,
             timeout: 30000,
         });
+        if (createdLease?.status === 'Active' && createdLease?.id) {
+            await (0, billingAutomation_service_1.generateAutoInvoicesForLease)(createdLease.id);
+        }
+        return createdLease;
     }
     async updateLease(id, data, companyId) {
         const lease = await database_1.default.lease.findFirst({

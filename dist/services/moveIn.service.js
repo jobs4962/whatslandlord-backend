@@ -230,7 +230,7 @@ class MoveInService {
         if (completedInspections.length === 0) {
             console.warn('Inspection skipped by manager, completing Move In process directly.');
         }
-        return database_1.default.$transaction(async (tx) => {
+        const result = await database_1.default.$transaction(async (tx) => {
             // 1. Update MoveIn status
             const updatedMoveIn = await tx.moveIn.update({
                 where: { id },
@@ -359,6 +359,11 @@ class MoveInService {
                 invoice: generatedInvoice,
             };
         });
+        // Generate any due/backdated monthly invoices up to today immediately on Move-In completion
+        if (moveIn.leaseId) {
+            await (0, billingAutomation_service_1.generateAutoInvoicesForLease)(moveIn.leaseId);
+        }
+        return result;
     }
 }
 exports.MoveInService = MoveInService;

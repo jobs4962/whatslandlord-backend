@@ -5,6 +5,7 @@ import { createNotification } from './notification.helper';
 import {
   calculateProratedFirstMonthRent,
   calculateProratedLastMonthRent,
+  generateAutoInvoicesForLease,
   parseDateUTC,
 } from './billingAutomation.service';
 
@@ -243,7 +244,7 @@ export class MoveInService {
       console.warn('Inspection skipped by manager, completing Move In process directly.');
     }
 
-    return prisma.$transaction(async (tx) => {
+    const result = await prisma.$transaction(async (tx) => {
       // 1. Update MoveIn status
       const updatedMoveIn = await tx.moveIn.update({
         where: { id },
@@ -385,6 +386,13 @@ export class MoveInService {
         invoice: generatedInvoice,
       };
     });
+
+    // Generate any due/backdated monthly invoices up to today immediately on Move-In completion
+    if (moveIn.leaseId) {
+      await generateAutoInvoicesForLease(moveIn.leaseId);
+    }
+
+    return result;
   }
 }
 

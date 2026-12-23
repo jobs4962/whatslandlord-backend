@@ -3,6 +3,7 @@ import { getValidUserId } from '../utils/auditHelper';
 import { AppError } from '../utils/appError';
 import { getSoftDeletedSets } from '../utils/restoreBinFilter';
 import { purgeLeasePermanently } from '../utils/permanentDeleteHelper';
+import { generateAutoInvoicesForLease } from './billingAutomation.service';
 
 export class LeaseService {
   async getAllLeases(companyId?: string) {
@@ -69,7 +70,7 @@ export class LeaseService {
   }
 
   async createLease(data: any) {
-    return prisma.$transaction(async (tx) => {
+    const createdLease = await prisma.$transaction(async (tx) => {
       const leaseStatus = data.status || 'Pending_Move_In';
       const moveInStatus = (leaseStatus === 'Active' || data.moveInStatus === 'COMPLETED') ? 'COMPLETED' : 'SCHEDULED';
       const completedDate = moveInStatus === 'COMPLETED' ? new Date() : null;
@@ -135,6 +136,12 @@ export class LeaseService {
       maxWait: 10000,
       timeout: 30000,
     });
+
+    if (createdLease?.status === 'Active' && createdLease?.id) {
+      await generateAutoInvoicesForLease(createdLease.id);
+    }
+
+    return createdLease;
   }
 
   async updateLease(id: string, data: any, companyId?: string) {

@@ -8,6 +8,7 @@ exports.getNewYorkDate = getNewYorkDate;
 exports.calculateProratedFirstMonthRent = calculateProratedFirstMonthRent;
 exports.calculateProratedLastMonthRent = calculateProratedLastMonthRent;
 exports.parseDateUTC = parseDateUTC;
+exports.generateAutoInvoicesForLease = generateAutoInvoicesForLease;
 exports.generateAutoInvoices = generateAutoInvoices;
 exports.generateAutoLateFees = generateAutoLateFees;
 const database_1 = __importDefault(require("../config/database"));
@@ -72,6 +73,162 @@ function parseDateUTC(dateStr) {
     }
     return new Date(Date.UTC(year, month - 1, day));
 }
+async function generateInvoicesForLeaseRecord(lease, today, softDeleted, suppressedBillingMonthsMap) {
+    if (!lease?.tenantId || !lease?.startDate)
+        return 0;
+    if (softDeleted.leases.has(lease.id) ||
+        softDeleted.tenants.has(lease.tenantId) ||
+        (lease.unitId && softDeleted.units.has(lease.unitId)) ||
+        (lease.propertyId && (softDeleted.properties.has(lease.propertyId) || softDeleted.inactiveProperties.has(lease.propertyId))) ||
+        (lease.property?.ownerId && softDeleted.owners.has(lease.property.ownerId))) {
+        return 0;
+    }
+    const rawInvoiceStartStr = lease.tenant?.invoiceStartDate;
+    const parsedInvoiceStart = rawInvoiceStartStr ? parseDateUTC(rawInvoiceStartStr) : null;
+    const start = (parsedInvoiceStart && !isNaN(parsedInvoiceStart.getTime()))
+        ? parsedInvoiceStart
+        : parseDateUTC(lease.startDate.toISOString());
+    if (!start || start > today)
+        return 0;
+    let end = lease.endDate ? parseDateUTC(lease.endDate.toISOString()) : new Date(Date.UTC(2099, 11, 31));
+    if (!end)
+        return 0;
+    // If an active MoveOut is scheduled earlier than lease.endDate, stop & prorate at moveOut.scheduledDate
+    if (lease.moveOut && lease.moveOut.status !== 'CANCELLED' && lease.moveOut.scheduledDate) {
+        const moveOutEnd = parseDateUTC(lease.moveOut.scheduledDate.toISOString());
+        if (moveOutEnd && moveOutEnd < end) {
+            end = moveOutEnd;
+        }
+    }
+    // Option A: If renewal was accepted for this lease, tenant continues into next lease without end-month proration
+    const isRenewalAccepted = lease.renewal?.status === 'ACCEPTED';
+    const endYearMonth = end.toISOString().slice(0, 7);
+    const currentYearMonth = today.toISOString().slice(0, 7);
+    // Verify today is not past lease end date
+    const limitDate = today < end ? today : end;
+    // Batch fetch existing rent invoices for this tenant to avoid connection pool exhaustion
+    const existingInvoices = await database_1.default.invoice.findMany({
+        where: {
+            tenantId: lease.tenantId,
+            lineItems: {
+                contains: 'Rent',
+            },
+        },
+        select: {
+            dueDate: true,
+        },
+    });
+    // Deduplicate by YYYY-MM so a month never gets two rent invoices (e.g. 1st vs 10th/15th),
+    // and never regenerate months sitting in Restore Bin or permanently purged
+    const existingYearMonths = new Set(existingInvoices
+        .map((i) => String(i.dueDate || '').slice(0, 7))
+        .filter(Boolean));
+    const suppressedMonths = suppressedBillingMonthsMap.get(lease.tenantId);
+    if (suppressedMonths) {
+        suppressedMonths.forEach((ym) => existingYearMonths.add(ym));
+    }
+    let createdCount = 0;
+    let elapsedMonths = 0;
+    let currentBillingDate = new Date(start.getTime());
+    while (currentBillingDate <= limitDate) {
+        const billingDateStr = currentBillingDate.toISOString().split('T')[0];
+        const billingYearMonth = billingDateStr.slice(0, 7);
+        if (!existingYearMonths.has(billingYearMonth)) {
+            const tenantName = lease.tenant ? `${lease.tenant.firstName || ''} ${lease.tenant.lastName || ''}`.trim() : 'Tenant';
+            const isFirstMonth = elapsedMonths === 0;
+            const isLastMonth = !isRenewalAccepted && billingYearMonth === endYearMonth;
+            const proration = isFirstMonth && isLastMonth
+                ? calculateProratedLastMonthRent(lease.rentAmount, end, start)
+                : isFirstMonth
+                    ? calculateProratedFirstMonthRent(lease.rentAmount, start)
+                    : isLastMonth
+                        ? calculateProratedLastMonthRent(lease.rentAmount, end)
+                        : { amount: lease.rentAmount, isProrated: false, daysInMonth: 0, remainingDays: 0 };
+            const invoiceAmount = proration.amount;
+            const lineItems = [
+                {
+                    description: proration.isProrated
+                        ? `Prorated Rent Charge (${proration.remainingDays}/${proration.daysInMonth} days)`
+                        : 'Rent Charge',
+                    amount: invoiceAmount,
+                },
+            ];
+            const createdInvoice = await database_1.default.invoice.create({
+                data: {
+                    tenantId: lease.tenantId,
+                    tenantName,
+                    propertyId: lease.propertyId,
+                    propertyName: lease.property?.name || 'Property',
+                    unitNumber: lease.unit?.unitNumber || 'Unit',
+                    dueDate: billingDateStr,
+                    amount: invoiceAmount,
+                    balance: invoiceAmount,
+                    paidAmount: 0,
+                    status: 'Sent',
+                    lineItems: JSON.stringify(lineItems),
+                    notes: proration.isProrated
+                        ? `Auto-generated prorated rent invoice for ${billingDateStr} (${proration.remainingDays}/${proration.daysInMonth} days)`
+                        : `Auto-generated rent invoice for billing cycle starting ${billingDateStr}`,
+                    companyId: lease.companyId,
+                },
+            });
+            existingYearMonths.add(billingYearMonth);
+            createdCount += 1;
+            console.log(`[Auto-Billing (NY)] Created invoice for ${tenantName} for cycle date ${billingDateStr} (amount: $${invoiceAmount})`);
+            // Send invoice email only for current-month invoices (skip backdated catch-up months)
+            if (lease.companyId && createdInvoice.tenantId && billingYearMonth === currentYearMonth) {
+                email_service_1.emailService.sendInvoiceGeneratedEmail(lease.companyId, createdInvoice).catch((err) => {
+                    console.error('[Auto-Billing Invoice Email Trigger] Error:', err);
+                });
+            }
+        }
+        // Advance to the 1st of the next billing cycle month (2nd month onwards is always 1st of month)
+        elapsedMonths++;
+        currentBillingDate = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + elapsedMonths, 1));
+    }
+    return createdCount;
+}
+/**
+ * Generates any missing auto rent invoices from lease startDate through today (NY time)
+ * for a single newly activated lease (Move-In completion or direct Active Lease creation).
+ */
+async function generateAutoInvoicesForLease(leaseId) {
+    if (!leaseId)
+        return 0;
+    try {
+        const today = getNewYorkDate();
+        const lease = await database_1.default.lease.findFirst({
+            where: {
+                id: leaseId,
+                status: 'Active',
+                tenant: {
+                    status: { not: 'Inactive' },
+                },
+                property: {
+                    status: { notIn: ['Deleted', 'Inactive'] },
+                },
+            },
+            include: {
+                tenant: true,
+                property: true,
+                unit: true,
+                renewal: true,
+                moveOut: true,
+            },
+        });
+        if (!lease)
+            return 0;
+        const [softDeleted, suppressedBillingMonthsMap] = await Promise.all([
+            (0, restoreBinFilter_1.getSoftDeletedSets)(lease.companyId || undefined),
+            (0, restoreBinFilter_1.getSuppressedBillingMonthsMap)(),
+        ]);
+        return await generateInvoicesForLeaseRecord(lease, today, softDeleted, suppressedBillingMonthsMap);
+    }
+    catch (error) {
+        console.error(`[Auto-Billing (NY)] Immediate invoice generation error for lease ${leaseId}:`, error);
+        return 0;
+    }
+}
 async function generateAutoInvoices() {
     try {
         const today = getNewYorkDate();
@@ -117,114 +274,7 @@ async function generateAutoInvoices() {
         });
         for (const lease of activeLeases) {
             try {
-                if (!lease.tenantId || !lease.startDate)
-                    continue;
-                if (softDeleted.leases.has(lease.id) ||
-                    softDeleted.tenants.has(lease.tenantId) ||
-                    (lease.unitId && softDeleted.units.has(lease.unitId)) ||
-                    (lease.propertyId && (softDeleted.properties.has(lease.propertyId) || softDeleted.inactiveProperties.has(lease.propertyId))) ||
-                    (lease.property?.ownerId && softDeleted.owners.has(lease.property.ownerId))) {
-                    continue;
-                }
-                const rawInvoiceStartStr = lease.tenant?.invoiceStartDate;
-                const parsedInvoiceStart = rawInvoiceStartStr ? parseDateUTC(rawInvoiceStartStr) : null;
-                const start = (parsedInvoiceStart && !isNaN(parsedInvoiceStart.getTime()))
-                    ? parsedInvoiceStart
-                    : parseDateUTC(lease.startDate.toISOString());
-                if (!start || start > today)
-                    continue;
-                let end = lease.endDate ? parseDateUTC(lease.endDate.toISOString()) : new Date(Date.UTC(2099, 11, 31));
-                if (!end)
-                    continue;
-                // If an active MoveOut is scheduled earlier than lease.endDate, stop & prorate at moveOut.scheduledDate
-                if (lease.moveOut && lease.moveOut.status !== 'CANCELLED' && lease.moveOut.scheduledDate) {
-                    const moveOutEnd = parseDateUTC(lease.moveOut.scheduledDate.toISOString());
-                    if (moveOutEnd && moveOutEnd < end) {
-                        end = moveOutEnd;
-                    }
-                }
-                // Option A: If renewal was accepted for this lease, tenant continues into next lease without end-month proration
-                const isRenewalAccepted = lease.renewal?.status === 'ACCEPTED';
-                const endYearMonth = end.toISOString().slice(0, 7);
-                // Verify today is not past lease end date
-                const limitDate = today < end ? today : end;
-                // Batch fetch existing rent invoices for this tenant to avoid connection pool exhaustion
-                const existingInvoices = await database_1.default.invoice.findMany({
-                    where: {
-                        tenantId: lease.tenantId,
-                        lineItems: {
-                            contains: 'Rent',
-                        },
-                    },
-                    select: {
-                        dueDate: true,
-                    },
-                });
-                // Deduplicate by YYYY-MM so a month never gets two rent invoices (e.g. 1st vs 10th/15th),
-                // and never regenerate months sitting in Restore Bin or permanently purged
-                const existingYearMonths = new Set(existingInvoices
-                    .map((i) => String(i.dueDate || '').slice(0, 7))
-                    .filter(Boolean));
-                const suppressedMonths = suppressedBillingMonthsMap.get(lease.tenantId);
-                if (suppressedMonths) {
-                    suppressedMonths.forEach((ym) => existingYearMonths.add(ym));
-                }
-                let elapsedMonths = 0;
-                let currentBillingDate = new Date(start.getTime());
-                while (currentBillingDate <= limitDate) {
-                    const billingDateStr = currentBillingDate.toISOString().split('T')[0];
-                    const billingYearMonth = billingDateStr.slice(0, 7);
-                    if (!existingYearMonths.has(billingYearMonth)) {
-                        const tenantName = lease.tenant ? `${lease.tenant.firstName || ''} ${lease.tenant.lastName || ''}`.trim() : 'Tenant';
-                        const isFirstMonth = elapsedMonths === 0;
-                        const isLastMonth = !isRenewalAccepted && billingYearMonth === endYearMonth;
-                        const proration = isFirstMonth && isLastMonth
-                            ? calculateProratedLastMonthRent(lease.rentAmount, end, start)
-                            : isFirstMonth
-                                ? calculateProratedFirstMonthRent(lease.rentAmount, start)
-                                : isLastMonth
-                                    ? calculateProratedLastMonthRent(lease.rentAmount, end)
-                                    : { amount: lease.rentAmount, isProrated: false, daysInMonth: 0, remainingDays: 0 };
-                        const invoiceAmount = proration.amount;
-                        const lineItems = [
-                            {
-                                description: proration.isProrated
-                                    ? `Prorated Rent Charge (${proration.remainingDays}/${proration.daysInMonth} days)`
-                                    : 'Rent Charge',
-                                amount: invoiceAmount,
-                            },
-                        ];
-                        const createdInvoice = await database_1.default.invoice.create({
-                            data: {
-                                tenantId: lease.tenantId,
-                                tenantName,
-                                propertyId: lease.propertyId,
-                                propertyName: lease.property?.name || 'Property',
-                                unitNumber: lease.unit?.unitNumber || 'Unit',
-                                dueDate: billingDateStr,
-                                amount: invoiceAmount,
-                                balance: invoiceAmount,
-                                paidAmount: 0,
-                                status: 'Sent',
-                                lineItems: JSON.stringify(lineItems),
-                                notes: proration.isProrated
-                                    ? `Auto-generated prorated rent invoice for ${billingDateStr} (${proration.remainingDays}/${proration.daysInMonth} days)`
-                                    : `Auto-generated rent invoice for billing cycle starting ${billingDateStr}`,
-                                companyId: lease.companyId,
-                            },
-                        });
-                        existingYearMonths.add(billingYearMonth);
-                        console.log(`[Auto-Billing (NY)] Created invoice for ${tenantName} for cycle date ${billingDateStr} (amount: $${invoiceAmount})`);
-                        if (lease.companyId && createdInvoice.tenantId) {
-                            email_service_1.emailService.sendInvoiceGeneratedEmail(lease.companyId, createdInvoice).catch((err) => {
-                                console.error('[Auto-Billing Invoice Email Trigger] Error:', err);
-                            });
-                        }
-                    }
-                    // Advance to the 1st of the next billing cycle month (2nd month onwards is always 1st of month)
-                    elapsedMonths++;
-                    currentBillingDate = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + elapsedMonths, 1));
-                }
+                await generateInvoicesForLeaseRecord(lease, today, softDeleted, suppressedBillingMonthsMap);
             }
             catch (leaseError) {
                 console.error(`[Auto-Billing (NY)] Skipping lease ${lease.id} (tenant ${lease.tenantId}) due to error:`, leaseError);
