@@ -550,8 +550,11 @@ export class ReportRepository {
     if (unitId) {
       const u = await prisma.unit.findUnique({
         where: { id: unitId },
-        select: { id: true, unitNumber: true },
+        select: { id: true, unitNumber: true, propertyId: true },
       });
+      if (!u || (propertyId && u.propertyId !== propertyId) || softDeleted.units.includes(unitId)) {
+        return { invoices: [], totalRecords: 0, summary: { totalDelinquentBalance: 0, totalOriginalAmount: 0, totalDelinquentTenants: 0, totalDelinquentInvoices: 0, averageDaysLate: 0 } };
+      }
       if (u?.unitNumber) {
         unitNumberToMatch = u.unitNumber.replace(/^unit\s*/i, '').trim();
       }
@@ -563,8 +566,9 @@ export class ReportRepository {
         OR: [
           { tenant: { unitId } },
           ...(unitNumberToMatch ? [
-            { unitNumber: { equals: unitNumberToMatch, mode: 'insensitive' } },
-            { unitNumber: { contains: unitNumberToMatch, mode: 'insensitive' } },
+            { unitNumber: unitNumberToMatch },
+            { unitNumber: `Unit ${unitNumberToMatch}` },
+            { unitNumber: { contains: unitNumberToMatch } },
           ] : []),
         ],
       });
@@ -636,6 +640,7 @@ export class ReportRepository {
             (!inv.propertyId || u.propertyId === inv.propertyId)
         );
       if (!matchedUnit) return false;
+      if (unitId && matchedUnit.id !== unitId) return false;
       if (inv.tenant.unitId && inv.tenant.unitId !== matchedUnit.id) return false;
 
       const bal = Number(inv.balance ?? (Number(inv.amount || 0) - Number(inv.paidAmount || 0)));
@@ -1098,9 +1103,26 @@ export class ReportRepository {
 
     const andConditions: any[] = [];
 
+    const emptyPaymentSummary = {
+      totalCollectedAmount: 0,
+      fullPaidAmount: 0,
+      fullPaidCount: 0,
+      partialPaidAmount: 0,
+      partialPaidCount: 0,
+      totalTransactions: 0,
+      averageTransaction: 0,
+      methodMap: {},
+    };
+
     if (unitId) {
       if (softDeleted.units.includes(unitId)) {
-        return { payments: [], totalRecords: 0, summary: { totalCollectedAmount: 0, totalTransactions: 0, averageTransaction: 0, methodMap: {} } };
+        return { payments: [], totalRecords: 0, summary: emptyPaymentSummary };
+      }
+      if (propertyId) {
+        const u = await prisma.unit.findUnique({ where: { id: unitId }, select: { propertyId: true } });
+        if (!u || u.propertyId !== propertyId) {
+          return { payments: [], totalRecords: 0, summary: emptyPaymentSummary };
+        }
       }
       andConditions.push({
         OR: [
@@ -1112,27 +1134,57 @@ export class ReportRepository {
 
     if (tenantId) {
       if (softDeleted.tenants.includes(tenantId)) {
-        return { payments: [], totalRecords: 0, summary: { totalCollectedAmount: 0, totalTransactions: 0, averageTransaction: 0, methodMap: {} } };
+        return { payments: [], totalRecords: 0, summary: emptyPaymentSummary };
       }
       whereClause.tenantId = tenantId;
     }
 
     if (paymentMethod && paymentMethod !== 'All Methods' && paymentMethod !== 'all') {
-      if (paymentMethod.toLowerCase().includes('offline')) {
-        whereClause.paymentMethod = { in: ['Offline', 'Offline_Partial', 'offline', 'offline_partial'] };
-      } else {
-        whereClause.paymentMethod = { in: [paymentMethod, paymentMethod.toLowerCase(), paymentMethod.toUpperCase()] };
+      const mNorm = String(paymentMethod).toLowerCase().replace(/[\s_-]/g, '');
+      const methodMapLookup: Record<string, string[]> = {
+        ach: ['ACH'],
+        achdirect: ['ACH'],
+        creditcard: ['CreditCard'],
+        debitcard: ['DebitCard'],
+        banktransfer: ['BankTransfer'],
+        bankwire: ['BankTransfer'],
+        wiretransfer: ['WireTransfer'],
+        cash: ['Cash'],
+        check: ['Check'],
+        moneyorder: ['MoneyOrder'],
+        zelle: ['Zelle'],
+        offlinepartial: ['Offline_Partial'],
+        offline: ['Offline', 'Offline_Partial'],
+      };
+      const matchedMethods = methodMapLookup[mNorm];
+      if (!matchedMethods || matchedMethods.length === 0) {
+        return { payments: [], totalRecords: 0, summary: emptyPaymentSummary };
       }
+      whereClause.paymentMethod =
+        matchedMethods.length === 1 ? (matchedMethods[0] as any) : ({ in: matchedMethods } as any);
     }
 
     if (status && status !== 'All Statuses' && status !== 'all') {
-      const stNorm = status.toLowerCase().replace(/[\s_-]/g, '');
+      const stNorm = String(status).toLowerCase().replace(/[\s_-]/g, '');
       if (stNorm === 'partiallypaid' || stNorm === 'partial') {
-        whereClause.status = { in: ['PartiallyPaid', 'Partially Paid', 'Partial'] as any };
-      } else if (stNorm === 'paid') {
-        whereClause.status = { in: ['Paid', 'Cleared', 'Completed'] as any };
+        andConditions.push({
+          OR: [{ status: 'PartiallyPaid' as any }, { paymentMethod: 'Offline_Partial' as any }],
+        });
+      } else if (stNorm === 'paid' || stNorm === 'cleared' || stNorm === 'completed') {
+        whereClause.status = 'Paid' as any;
+        andConditions.push({
+          paymentMethod: { not: 'Offline_Partial' as any },
+        });
+      } else if (stNorm === 'pending') {
+        whereClause.status = 'Pending' as any;
+      } else if (stNorm === 'failed') {
+        whereClause.status = 'Failed' as any;
+      } else if (stNorm === 'refunded') {
+        whereClause.status = 'Refunded' as any;
+      } else if (stNorm === 'voided' || stNorm === 'void') {
+        whereClause.status = 'Voided' as any;
       } else {
-        whereClause.status = { in: [status, status.toLowerCase(), status.toUpperCase()] as any };
+        return { payments: [], totalRecords: 0, summary: emptyPaymentSummary };
       }
     }
 
