@@ -283,7 +283,10 @@ class PaymentService {
      * Verify Razorpay Payment Signature (mandatory) and save DB payment only on valid verification
      */
     async verifyRazorpayPayment(data) {
-        if (!data.razorpayOrderId || !data.razorpayPaymentId || !data.razorpaySignature) {
+        const cleanOrderId = (data.razorpayOrderId || '').trim();
+        const cleanPaymentId = (data.razorpayPaymentId || '').trim();
+        const cleanSignature = (data.razorpaySignature || '').trim();
+        if (!cleanOrderId || !cleanPaymentId || !cleanSignature) {
             throw new appError_1.AppError('Missing Razorpay payment verification parameters.', 400, 'SIGNATURE_INVALID');
         }
         const creds = await this.resolveProviderCredentials('RAZORPAY', data.companyId, data.propertyId, {
@@ -292,15 +295,37 @@ class PaymentService {
         });
         const expectedSignature = crypto
             .createHmac('sha256', creds.secretKey)
-            .update(`${data.razorpayOrderId}|${data.razorpayPaymentId}`)
+            .update(`${cleanOrderId}|${cleanPaymentId}`)
             .digest('hex');
-        if (expectedSignature !== data.razorpaySignature) {
+        if (expectedSignature !== cleanSignature) {
             throw new appError_1.AppError('Invalid Razorpay signature. Transaction failed.', 400, 'SIGNATURE_INVALID');
         }
+        // Fetch authoritative payment amount & status from Razorpay API (do not trust client-submitted amount)
+        const authHeader = Buffer.from(`${creds.publicKey}:${creds.secretKey}`).toString('base64');
+        const rzpRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(cleanPaymentId)}`, {
+            method: 'GET',
+            headers: {
+                Authorization: `Basic ${authHeader}`,
+            },
+        });
+        const rzpPayment = await rzpRes.json().catch(() => ({}));
+        if (!rzpRes.ok || !rzpPayment?.id) {
+            throw new appError_1.AppError(rzpPayment?.error?.description || 'Failed to verify Razorpay payment details.', 400, 'RAZORPAY_VERIFY_FAILED');
+        }
+        if (rzpPayment.order_id && rzpPayment.order_id !== cleanOrderId) {
+            throw new appError_1.AppError('Razorpay payment does not match order ID.', 400, 'ORDER_MISMATCH');
+        }
+        if (rzpPayment.status !== 'captured' && rzpPayment.status !== 'authorized') {
+            throw new appError_1.AppError('Razorpay payment has not been completed.', 400, 'PAYMENT_NOT_PAID');
+        }
+        const verifiedAmount = Math.round(((Number(rzpPayment.amount) || 0) / 100) * 100) / 100;
+        if (!Number.isFinite(verifiedAmount) || verifiedAmount <= 0) {
+            throw new appError_1.AppError('Invalid verified Razorpay payment amount.', 400, 'PAYMENT_AMOUNT_INVALID');
+        }
         return this.processPayment({
-            amount: data.amount,
+            amount: verifiedAmount,
             paymentMethod: 'CreditCard',
-            referenceNumber: `RAZORPAY-${data.razorpayPaymentId}`,
+            referenceNumber: `RAZORPAY-${cleanPaymentId}`,
             createdBy: 'Tenant Portal (Razorpay)',
             gatewayVerified: true,
             companyId: creds.companyId || data.companyId,
