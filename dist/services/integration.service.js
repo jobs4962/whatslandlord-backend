@@ -43,18 +43,6 @@ class IntegrationService {
                 hasToken: !!activeIntegrationsMap.get('WHATSAPP')?.encryptedAuthToken,
             },
             {
-                id: 'int-sendgrid',
-                name: 'Twilio SendGrid (Email)',
-                provider: 'SENDGRID',
-                category: 'Communications',
-                description: 'Connect Twilio SendGrid to dispatch automated emails for tenant registrations, leases, and invoices.',
-                logo: '📧',
-                status: activeIntegrationsMap.get('SENDGRID')?.status || 'Inactive',
-                accountSid: activeIntegrationsMap.get('SENDGRID')?.accountSid || '', // From Name (e.g. Property Management)
-                senderId: activeIntegrationsMap.get('SENDGRID')?.senderId || '', // From Email (Verified Sender)
-                hasToken: !!activeIntegrationsMap.get('SENDGRID')?.encryptedAuthToken,
-            },
-            {
                 id: 'int-stripe',
                 name: 'Stripe Payments',
                 provider: 'STRIPE',
