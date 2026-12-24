@@ -555,14 +555,7 @@ class PaymentService {
                 },
             };
         }
-        // Clean up any historical REFUND- entries from rentPayment table so they never pollute rent collections
-        await database_1.default.rentPayment.deleteMany({
-            where: {
-                referenceNumber: {
-                    startsWith: 'REFUND-',
-                },
-            },
-        }).catch(() => null);
+        // Filter out historical REFUND- entries from rentPayment queries without hard-deleting them
         const cleanWhereClause = {
             ...whereClause,
             NOT: {

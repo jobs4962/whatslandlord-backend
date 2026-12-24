@@ -2,7 +2,6 @@ import prisma from '../config/database';
 import { getValidUserId } from '../utils/auditHelper';
 import { AppError } from '../utils/appError';
 import { getSoftDeletedSets } from '../utils/restoreBinFilter';
-import { purgeLeasePermanently } from '../utils/permanentDeleteHelper';
 import { generateAutoInvoicesForLease } from './billingAutomation.service';
 
 export class LeaseService {
@@ -12,6 +11,7 @@ export class LeaseService {
     const filterActiveLeases = (leases: any[]) =>
       (leases || []).filter(
         (l) =>
+          !softDeleted.leases.has(l.id) &&
           (!l.propertyId || (!softDeleted.properties.has(l.propertyId) && !softDeleted.inactiveProperties.has(l.propertyId))) &&
           (!l.unitId || !softDeleted.units.has(l.unitId)) &&
           (!l.tenantId || !softDeleted.tenants.has(l.tenantId)) &&
@@ -227,10 +227,29 @@ export class LeaseService {
       if (!targetLease) throw new AppError('Lease not found.', 404, 'NOT_FOUND');
     } else {
       targetLease = await prisma.lease.findUnique({ where: { id } });
+      if (!targetLease) throw new AppError('Lease not found.', 404, 'NOT_FOUND');
     }
-    await prisma.$transaction(async (tx) => {
-      await purgeLeasePermanently(tx, id);
-    });
+
+    // Soft-delete only: keep lease & payments intact in DB until Permanent Delete from Restore Bin
+    const existingBin = (await prisma.$queryRawUnsafe(
+      `SELECT id FROM restore_bin WHERE entityType = 'Lease' AND entityId = ? LIMIT 1`,
+      id
+    ).catch(() => [])) as any[];
+    if (!existingBin || existingBin.length === 0) {
+      const binId = `bin-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const now = new Date();
+      await prisma.$executeRawUnsafe(
+        `INSERT INTO restore_bin (id, entityType, entityId, title, subtitle, data, deletedBy, companyId, createdAt, deletedAt)
+         VALUES (?, 'Lease', ?, ?, '', ?, 'System', ?, ?, ?)`,
+        binId,
+        id,
+        `Lease #${id.substring(0, 8)}`,
+        JSON.stringify(targetLease),
+        targetLease.companyId || companyId || null,
+        now,
+        now
+      ).catch(() => {});
+    }
     return targetLease;
   }
 }

@@ -8,14 +8,14 @@ const database_1 = __importDefault(require("../config/database"));
 const auditHelper_1 = require("../utils/auditHelper");
 const appError_1 = require("../utils/appError");
 const restoreBinFilter_1 = require("../utils/restoreBinFilter");
-const permanentDeleteHelper_1 = require("../utils/permanentDeleteHelper");
 const billingAutomation_service_1 = require("./billingAutomation.service");
 class LeaseService {
     async getAllLeases(companyId) {
         if (!companyId)
             return [];
         const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(companyId);
-        const filterActiveLeases = (leases) => (leases || []).filter((l) => (!l.propertyId || (!softDeleted.properties.has(l.propertyId) && !softDeleted.inactiveProperties.has(l.propertyId))) &&
+        const filterActiveLeases = (leases) => (leases || []).filter((l) => !softDeleted.leases.has(l.id) &&
+            (!l.propertyId || (!softDeleted.properties.has(l.propertyId) && !softDeleted.inactiveProperties.has(l.propertyId))) &&
             (!l.unitId || !softDeleted.units.has(l.unitId)) &&
             (!l.tenantId || !softDeleted.tenants.has(l.tenantId)) &&
             l.unit?.status !== 'Deleted' &&
@@ -216,10 +216,17 @@ class LeaseService {
         }
         else {
             targetLease = await database_1.default.lease.findUnique({ where: { id } });
+            if (!targetLease)
+                throw new appError_1.AppError('Lease not found.', 404, 'NOT_FOUND');
         }
-        await database_1.default.$transaction(async (tx) => {
-            await (0, permanentDeleteHelper_1.purgeLeasePermanently)(tx, id);
-        });
+        // Soft-delete only: keep lease & payments intact in DB until Permanent Delete from Restore Bin
+        const existingBin = (await database_1.default.$queryRawUnsafe(`SELECT id FROM restore_bin WHERE entityType = 'Lease' AND entityId = ? LIMIT 1`, id).catch(() => []));
+        if (!existingBin || existingBin.length === 0) {
+            const binId = `bin-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+            const now = new Date();
+            await database_1.default.$executeRawUnsafe(`INSERT INTO restore_bin (id, entityType, entityId, title, subtitle, data, deletedBy, companyId, createdAt, deletedAt)
+         VALUES (?, 'Lease', ?, ?, '', ?, 'System', ?, ?, ?)`, binId, id, `Lease #${id.substring(0, 8)}`, JSON.stringify(targetLease), targetLease.companyId || companyId || null, now, now).catch(() => { });
+        }
         return targetLease;
     }
 }

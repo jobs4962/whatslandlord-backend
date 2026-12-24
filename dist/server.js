@@ -190,23 +190,8 @@ async function bootstrapDb() {
             }).catch(() => { });
             logger_1.logger.info('✅ Restored owner rohit into database.');
         }
-        // 🛡️ Auto-clean orphaned MoveOuts and Leases referencing deleted Units so queries never crash
-        await database_1.default.$executeRawUnsafe(`
-      DELETE FROM move_outs WHERE unitId IS NOT NULL AND unitId NOT IN (SELECT id FROM units);
-    `).catch(() => { });
-        await database_1.default.$executeRawUnsafe(`
-      DELETE FROM leases WHERE unitId IS NOT NULL AND unitId NOT IN (SELECT id FROM units);
-    `).catch(() => { });
-        await database_1.default.$executeRawUnsafe(`
-      DELETE FROM move_ins WHERE unitId IS NOT NULL AND unitId NOT IN (SELECT id FROM units);
-    `).catch(() => { });
-        await database_1.default.$executeRawUnsafe(`
-      DELETE FROM rent_payments WHERE leaseId IS NOT NULL AND leaseId NOT IN (SELECT id FROM leases);
-    `).catch(() => { });
-        await database_1.default.$executeRawUnsafe(`
-      DELETE FROM rent_payments WHERE unitId IS NOT NULL AND unitId NOT IN (SELECT id FROM units);
-    `).catch(() => { });
-        logger_1.logger.info('🛡️ Orphaned leases, move_outs, and rent_payments auto-cleaned successfully.');
+        // Note: Automatic startup hard-deletes for orphaned leases, move_outs, move_ins, and rent_payments are disabled
+        // to prevent accidental silent data loss on restart.
         await (0, invoiceReconciliation_service_1.ensurePaymentAllocationsTable)();
         logger_1.logger.info('✅ Database schema bootstrap completed.');
     }

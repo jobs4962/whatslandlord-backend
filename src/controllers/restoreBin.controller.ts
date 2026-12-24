@@ -899,7 +899,7 @@ export class RestoreBinController {
           await assertUnitLimit(targetUnitCompanyId, 1);
         }
         const conflictCheck = await this.evaluateRestoreConflict(item, entityData);
-        const purgeConflicts = Boolean(req.body?.purgeConflicts) || conflictCheck.hasConflict;
+        const purgeConflicts = Boolean(req.body?.purgeConflicts);
 
         if (purgeConflicts && existing) {
           const bareUnit = String(existing.unitNumber || '').replace(/^unit\s+/i, '').trim();
@@ -944,7 +944,7 @@ export class RestoreBinController {
         }
       } else if (entityType === 'Tenant') {
         const conflictCheck = await this.evaluateRestoreConflict(item, entityData);
-        const purgeConflicts = Boolean(req.body?.purgeConflicts) || conflictCheck.hasConflict;
+        const purgeConflicts = Boolean(req.body?.purgeConflicts);
         const existing = await prisma.tenant.findUnique({ where: { id: entityId } }).catch(() => null);
 
         if (purgeConflicts && existing) {
@@ -1090,17 +1090,16 @@ export class RestoreBinController {
               unitId: entityData.unitId,
               startDate: entityData.startDate ? new Date(entityData.startDate) : new Date(),
               endDate: entityData.endDate ? new Date(entityData.endDate) : new Date(Date.now() + 365*24*60*60*1000),
-              rentAmount: entityData.rentAmount || 0,
-              status: 'Active',
+              rentAmount: Number(entityData.rentAmount ?? 0),
+              depositAmount: Number(entityData.depositAmount ?? 0),
+              status: (entityData.status && entityData.status !== 'Terminated' ? entityData.status : 'Active') as any,
               companyId: item.companyId || companyId || null,
             },
-          }).catch((err: any) => {
-            console.error('Failed to recreate restored lease in DB:', err);
           });
         }
       } else if (entityType === 'Owner') {
         const conflictCheck = await this.evaluateRestoreConflict(item, entityData);
-        const purgeConflicts = Boolean(req.body?.purgeConflicts) || conflictCheck.hasConflict;
+        const purgeConflicts = Boolean(req.body?.purgeConflicts);
 
         const existing = await prisma.owner.findUnique({ where: { id: entityId } }).catch(() => null);
         if (!existing) {

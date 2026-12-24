@@ -23,9 +23,13 @@ class MoveOutService {
                         }
                         : {}),
                 },
-                include: { unit: true },
+                include: { unit: true, renewal: true },
             });
             for (const l of leasesWithoutMoveOut) {
+                // Skip Expired leases that were renewed (ACCEPTED) so active renewed tenants don't get auto Move-Outs
+                if (String(l.status) === 'Expired' && l.renewal && String(l.renewal.status).toUpperCase() === 'ACCEPTED') {
+                    continue;
+                }
                 await database_1.default.moveOut.create({
                     data: {
                         leaseId: l.id,
