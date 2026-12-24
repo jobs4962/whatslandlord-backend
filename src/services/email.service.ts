@@ -33,39 +33,19 @@ export class EmailService {
     }
 
     try {
-      // Strictly query manager/company's own SendGrid integration
-      const integration = await prisma.companyIntegration.findFirst({
-        where: {
-          companyId,
-          provider: 'SENDGRID',
-          status: 'Active',
-        },
-      });
+      // Global SendGrid configuration from environment variables (single platform email for all companies)
+      const apiKey = process.env.SENDGRID_API_KEY?.trim() || '';
+      const senderEmail = process.env.SENDGRID_FROM_EMAIL?.trim() || '';
+      const senderName = process.env.SENDGRID_FROM_NAME?.trim() || 'WhatsLandlord';
 
-      if (!integration) {
-        console.log(`[SendGrid Email] Company ${companyId} has no active SendGrid integration. Skipping email.`);
-        return { success: false, reason: 'SendGrid integration is inactive or not configured for this company.' };
+      if (!apiKey) {
+        console.log(`[SendGrid Email] Global SENDGRID_API_KEY is not configured. Skipping email to ${to}.`);
+        return { success: false, reason: 'Global SENDGRID_API_KEY is not configured.' };
       }
-
-      if (!integration.encryptedAuthToken || !integration.encryptionIv) {
-        console.warn(`[SendGrid Email] Company ${companyId} SendGrid integration is missing API Key.`);
-        return { success: false, reason: 'SendGrid API key is missing.' };
-      }
-
-      let apiKey = '';
-      try {
-        apiKey = decrypt(integration.encryptedAuthToken, integration.encryptionIv);
-      } catch (err: any) {
-        console.error(`[SendGrid Email] Decryption failed for company ${companyId}:`, err.message);
-        return { success: false, reason: 'Failed to decrypt SendGrid API key.' };
-      }
-
-      const senderEmail = integration.senderId?.trim();
-      const senderName = integration.accountSid?.trim() || 'Property Management';
 
       if (!senderEmail || !senderEmail.includes('@')) {
-        console.warn(`[SendGrid Email] Company ${companyId} has invalid Sender Email: ${senderEmail}`);
-        return { success: false, reason: 'Verified sender email is invalid or missing.' };
+        console.warn(`[SendGrid Email] Invalid or missing global SENDGRID_FROM_EMAIL: ${senderEmail}`);
+        return { success: false, reason: 'Global SENDGRID_FROM_EMAIL is invalid or missing.' };
       }
 
       const payload = {
