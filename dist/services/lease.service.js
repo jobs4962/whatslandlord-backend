@@ -219,6 +219,10 @@ class LeaseService {
             if (!targetLease)
                 throw new appError_1.AppError('Lease not found.', 404, 'NOT_FOUND');
         }
+        // Only allow deleting Ended / Cancelled leases (after Terminate + Move-Out Complete)
+        if (!['Ended', 'Cancelled'].includes(String(targetLease.status || ''))) {
+            throw new appError_1.AppError('Only Ended or Cancelled leases can be deleted. Terminate the lease and complete Move-Out first.', 400, 'BAD_REQUEST');
+        }
         // Soft-delete only: keep lease & payments intact in DB until Permanent Delete from Restore Bin
         const existingBin = (await database_1.default.$queryRawUnsafe(`SELECT id FROM restore_bin WHERE entityType = 'Lease' AND entityId = ? LIMIT 1`, id).catch(() => []));
         if (!existingBin || existingBin.length === 0) {
