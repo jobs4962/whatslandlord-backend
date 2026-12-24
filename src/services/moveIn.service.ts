@@ -296,7 +296,9 @@ export class MoveInService {
         const dueDateStr = lease.startDate ? lease.startDate.toISOString().split('T')[0] : new Date().toISOString().split('T')[0];
         const tenantName = lease.tenant ? `${lease.tenant.firstName || ''} ${lease.tenant.lastName || ''}`.trim() : 'Resident';
         const propertyName = lease.property?.name || moveIn.unit?.property?.name || 'Property';
-        const unitNumber = lease.unit?.unitNumber || moveIn.unit?.unitNumber ? `Unit ${lease.unit?.unitNumber || moveIn.unit?.unitNumber}` : 'Unit';
+        const rawUnitNumber = String(lease.unit?.unitNumber || moveIn.unit?.unitNumber || '').trim();
+        const cleanUnitNumber = rawUnitNumber.replace(/^unit\s+/i, '').trim();
+        const unitNumber = cleanUnitNumber ? `Unit ${cleanUnitNumber}` : 'Unit';
 
         const billingYearMonth = dueDateStr.slice(0, 7);
 
