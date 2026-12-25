@@ -1171,6 +1171,7 @@ export class ReportRepository {
         check: ['Check'],
         moneyorder: ['MoneyOrder'],
         zelle: ['Zelle'],
+        cashapp: ['CashApp'],
         offlinepartial: ['Offline_Partial'],
         offline: ['Offline', 'Offline_Partial'],
       };

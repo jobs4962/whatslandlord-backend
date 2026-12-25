@@ -12,9 +12,34 @@ import { generateAutoInvoices, generateAutoLateFees } from './services/billingAu
 import { processTier4SaaSBilling } from './services/tier4Billing.service';
 import { ensurePaymentAllocationsTable } from './services/invoiceReconciliation.service';
 
+/**
+ * Lets rent_payments.paymentMethod accept 'CashApp'. The new value is appended to whatever
+ * the column already allows, so no existing value or row is changed. Runs once, then skips.
+ */
+async function ensureCashAppPaymentMethod() {
+  try {
+    const rows = await prisma.$queryRawUnsafe<{ columnType: string }[]>(
+      `SELECT CAST(COLUMN_TYPE AS CHAR) AS columnType FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rent_payments' AND COLUMN_NAME = 'paymentMethod'`
+    );
+    const columnType = String(rows?.[0]?.columnType || '');
+    if (!/^enum\(.+\)$/i.test(columnType) || columnType.includes("'CashApp'")) return;
+
+    const newType = `${columnType.slice(0, -1)},'CashApp')`;
+    await prisma.$executeRawUnsafe(
+      `ALTER TABLE rent_payments MODIFY COLUMN paymentMethod ${newType} NOT NULL DEFAULT 'ACH'`
+    );
+    logger.info('✅ Cash App payment method enabled in database.');
+  } catch (e: any) {
+    logger.warn(`Cash App payment method DDL warning: ${e.message}`);
+  }
+}
+
 async function bootstrapDb() {
   try {
     logger.info('⚙️ Bootstrapping database schema with new columns...');
+
+    await ensureCashAppPaymentMethod();
 
     const ownerCols = [
       'ALTER TABLE owner_documents ADD COLUMN ownerId VARCHAR(191) NULL;',

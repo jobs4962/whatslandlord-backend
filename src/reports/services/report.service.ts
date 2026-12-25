@@ -1031,7 +1031,8 @@ export class ReportService {
         : pStatusNorm === 'paid' || pStatusNorm === 'cleared' || pStatusNorm === 'completed' || !pStatusNorm
         ? 'Paid'
         : p.status;
-      const displayMethod = pMethodRaw === 'Offline_Partial' ? 'Offline (Partial)' : pMethodRaw;
+      const displayMethod =
+        pMethodRaw === 'Offline_Partial' ? 'Offline (Partial)' : pMethodRaw === 'CashApp' ? 'Cash App' : pMethodRaw;
 
       return {
         paymentId: p.id,
@@ -1070,14 +1071,14 @@ export class ReportService {
       Object.entries(rawMethodMap).forEach(([m, count]) => {
         if (count > maxCount) {
           maxCount = count;
-          topMethod = m === 'Offline_Partial' ? 'Offline (Partial)' : m;
+          topMethod = m === 'Offline_Partial' ? 'Offline (Partial)' : m === 'CashApp' ? 'Cash App' : m;
         }
       });
     } else {
       Object.entries(methodCounts).forEach(([m, count]) => {
         if (count > maxCount) {
           maxCount = count;
-          topMethod = m;
+          topMethod = m === 'CashApp' ? 'Cash App' : m;
         }
       });
     }
