@@ -76,7 +76,7 @@ export function computeCompanySubscriptionState(compObj: any) {
   };
 }
 
-export const SUPPORTED_LANGUAGES = ['en', 'es'];
+export const SUPPORTED_LANGUAGES = ['en', 'es', 'de'];
 
 export class AuthService {
   /** null = user never chose a language; undefined = preference could not be read. */
