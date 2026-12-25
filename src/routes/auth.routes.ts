@@ -10,6 +10,7 @@ router.post('/register', (req, res, next) => authController.register(req, res, n
 router.post('/refresh', (req, res, next) => authController.refresh(req, res, next));
 router.get('/session-status', authMiddleware, (req, res, next) => authController.getSessionStatus(req, res, next));
 router.post('/change-password', authMiddleware, (req, res, next) => authController.changePassword(req, res, next));
+router.put('/language', authMiddleware, (req, res, next) => authController.updateLanguage(req, res, next));
 router.get('/plans', (req, res, next) => authController.getPublicPlans(req, res, next));
 router.post('/create-hosted-payment', (req, res, next) => authController.createHostedPayment(req, res, next));
 router.post('/payment-attempt', (req, res, next) => authController.logPaymentAttempt(req, res, next));

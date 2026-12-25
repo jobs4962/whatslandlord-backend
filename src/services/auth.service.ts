@@ -76,7 +76,30 @@ export function computeCompanySubscriptionState(compObj: any) {
   };
 }
 
+export const SUPPORTED_LANGUAGES = ['en', 'es'];
+
 export class AuthService {
+  /** null = user never chose a language; undefined = preference could not be read. */
+  private async getLanguage(userId: string): Promise<string | null | undefined> {
+    try {
+      const row = await prisma.user.findUnique({ where: { id: userId }, select: { language: true } });
+      return row?.language ?? null;
+    } catch {
+      return undefined; // A display preference must never block login
+    }
+  }
+
+  async updateLanguage(userId: string | undefined, language: unknown) {
+    if (!userId) {
+      throw new AppError('Authentication credentials are required.', 401, 'UNAUTHORIZED');
+    }
+    if (typeof language !== 'string' || !SUPPORTED_LANGUAGES.includes(language)) {
+      throw new AppError('Unsupported language.', 400, 'BAD_REQUEST');
+    }
+    await prisma.user.update({ where: { id: userId }, data: { language }, select: { id: true } });
+    return { language };
+  }
+
   async login(email: string, pass: string) {
     let user = await prisma.user.findUnique({
       where: { email },
@@ -164,6 +187,7 @@ export class AuthService {
         lastName: user.lastName,
         roleId: user.roleId,
         roleName: finalRoleName,
+        language: await this.getLanguage(user.id),
         isPrimary,
         permissions: permissionsList,
         companyId: user.companyId,
@@ -218,6 +242,7 @@ export class AuthService {
 
     return {
       ...subState,
+      language: await this.getLanguage(user.id),
       forceLogout: false,
     };
   }

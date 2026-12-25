@@ -63,6 +63,15 @@ export class AuthController {
     }
   }
 
+  async updateLanguage(req: any, res: Response, next: NextFunction) {
+    try {
+      const result = await authService.updateLanguage(req.user?.userId, req.body?.language);
+      return sendSuccess({ res, data: result, message: 'Language updated.' });
+    } catch (error) {
+      next(error);
+    }
+  }
+
   async getPublicPlans(req: Request, res: Response, next: NextFunction) {
     try {
       const plans = await superAdminService.getPlans();

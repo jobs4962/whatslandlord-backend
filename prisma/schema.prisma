@@ -18,6 +18,7 @@ model User {
   roleId              String
   status              String           @default("Active")
   lastLogin           DateTime?
+  language            String?          @db.VarChar(5)
   createdAt           DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
   companyId           String?
