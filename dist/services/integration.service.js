@@ -16,20 +16,8 @@ class IntegrationService {
             where: { companyId },
         });
         const activeIntegrationsMap = new Map(dbIntegrations.map(i => [i.provider, i]));
-        // Global SENDGRID & TWILIO are managed via platform .env
+        // Global SENDGRID & TWILIO are managed via platform .env; WHATSAPP hidden from Manager marketplace
         return [
-            {
-                id: 'int-whatsapp',
-                name: 'WhatsApp Business (Meta API)',
-                provider: 'WHATSAPP',
-                category: 'Communications',
-                description: 'Configure Meta Cloud API to broadcast automated messages directly to tenant WhatsApp accounts.',
-                logo: '📱',
-                status: activeIntegrationsMap.get('WHATSAPP')?.status || 'Inactive',
-                accountSid: activeIntegrationsMap.get('WHATSAPP')?.accountSid || '', // Phone Number ID
-                senderId: activeIntegrationsMap.get('WHATSAPP')?.senderId || '', // Business Account ID
-                hasToken: !!activeIntegrationsMap.get('WHATSAPP')?.encryptedAuthToken,
-            },
             {
                 id: 'int-stripe',
                 name: 'Stripe Payments',
