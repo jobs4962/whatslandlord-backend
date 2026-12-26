@@ -12,7 +12,7 @@ function normalizePhoneNumber(raw) {
     if (!trimmed)
         return null;
     const hasPlus = trimmed.startsWith('+');
-    const digits = trimmed.replace(/\D/g, '');
+    const digits = trimmed.replace(/\D/g, '').replace(/^0+/, '');
     if (!digits || digits.length < 10)
         return null;
     if (hasPlus)

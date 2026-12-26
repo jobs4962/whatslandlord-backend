@@ -223,13 +223,13 @@ class InvoiceController {
             const id = req.params.id;
             const { status, amount, paidAmount, balance, notes, lineItems, dueDate } = req.body;
             const companyId = req.user?.companyId;
-            if (companyId) {
-                const check = await database_1.default.invoice.findFirst({
-                    where: { id, companyId },
-                });
-                if (!check)
-                    throw new Error('Invoice not found.');
-            }
+            const existingInvoice = await database_1.default.invoice.findFirst({
+                where: companyId ? { id, companyId } : { id },
+                select: { id: true, status: true },
+            });
+            if (!existingInvoice)
+                throw new Error('Invoice not found.');
+            const previousStatus = existingInvoice.status;
             let invoice = await database_1.default.invoice.update({
                 where: { id },
                 data: {
@@ -244,7 +244,8 @@ class InvoiceController {
                     }),
                 },
             });
-            if (companyId && invoice.tenantId && invoice.tenantId !== 'default' && status === 'Sent') {
+            // Only send Email/SMS when transitioning to 'Sent' (never resend on edits to an already-Sent invoice)
+            if (companyId && invoice.tenantId && invoice.tenantId !== 'default' && status === 'Sent' && previousStatus !== 'Sent') {
                 email_service_1.emailService.sendInvoiceGeneratedEmail(companyId, invoice).catch((err) => {
                     console.error('[Invoice Update/Sent Email Trigger] Error:', err);
                 });
