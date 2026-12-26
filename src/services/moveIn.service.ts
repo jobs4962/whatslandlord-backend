@@ -1,6 +1,8 @@
 import prisma from '../config/database';
 import { MoveInStatus, LeaseStatus, UnitStatus, TenantStatus } from '@prisma/client';
 import { getValidUserId } from '../utils/auditHelper';
+import { getSoftDeletedSets } from '../utils/restoreBinFilter';
+import { AppError } from '../utils/appError';
 import { createNotification } from './notification.helper';
 import {
   calculateProratedFirstMonthRent,
@@ -245,6 +247,29 @@ export class MoveInService {
     }
 
     const validUserId = await getValidUserId(userId);
+
+    // 1-Unit-1-Tenant Guard: block completing Move-In if another Active lease exists on this unit for a different tenant
+    if (moveIn.unitId) {
+      const softDeleted = await getSoftDeletedSets(moveIn.companyId || moveIn.lease?.companyId || undefined);
+      const otherActiveLeases = await prisma.lease.findMany({
+        where: {
+          unitId: moveIn.unitId,
+          status: 'Active',
+          ...(moveIn.leaseId ? { id: { not: moveIn.leaseId } } : {}),
+        },
+        select: { id: true, tenantId: true },
+      });
+      const conflict = otherActiveLeases.find(
+        (l) => !softDeleted.leases.has(l.id) && (!moveIn.lease?.tenantId || l.tenantId !== moveIn.lease.tenantId)
+      );
+      if (conflict) {
+        throw new AppError(
+          'This unit already has another active tenant/lease. Terminate and complete Move-Out first.',
+          400,
+          'UNIT_ALREADY_OCCUPIED'
+        );
+      }
+    }
 
     const { result, notificationPayload } = await prisma.$transaction(async (tx) => {
       // 1. Update MoveIn status

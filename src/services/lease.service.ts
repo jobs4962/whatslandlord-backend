@@ -106,6 +106,47 @@ export class LeaseService {
   }
 
   async createLease(data: any) {
+    const softDeleted = await getSoftDeletedSets(data.companyId);
+
+    // 1-Unit-1-Tenant Guard: block duplicate Active/Pending_Move_In leases on the same unit or tenant
+    if (data.unitId) {
+      const unitLeases = await prisma.lease.findMany({
+        where: {
+          unitId: data.unitId,
+          status: { in: ['Active', 'Pending_Move_In'] as any },
+          ...(data.companyId ? { companyId: data.companyId } : {}),
+        },
+        select: { id: true, tenantId: true, status: true },
+      });
+      const conflictingUnitLease = unitLeases.find((l) => !softDeleted.leases.has(l.id));
+      if (conflictingUnitLease) {
+        throw new AppError(
+          'This unit already has an active or pending lease. Terminate and complete Move-Out first.',
+          400,
+          'UNIT_ALREADY_LEASED'
+        );
+      }
+    }
+
+    if (data.tenantId) {
+      const tenantLeases = await prisma.lease.findMany({
+        where: {
+          tenantId: data.tenantId,
+          status: { in: ['Active', 'Pending_Move_In'] as any },
+          ...(data.companyId ? { companyId: data.companyId } : {}),
+        },
+        select: { id: true, unitId: true, status: true },
+      });
+      const conflictingTenantLease = tenantLeases.find((l) => !softDeleted.leases.has(l.id));
+      if (conflictingTenantLease) {
+        throw new AppError(
+          'This tenant already has an active or pending lease.',
+          400,
+          'TENANT_ALREADY_LEASED'
+        );
+      }
+    }
+
     const createdLease = await prisma.$transaction(async (tx) => {
       const leaseStatus = data.status || 'Pending_Move_In';
       const moveInStatus = (leaseStatus === 'Active' || data.moveInStatus === 'COMPLETED') ? 'COMPLETED' : 'SCHEDULED';
