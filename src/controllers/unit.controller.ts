@@ -8,6 +8,7 @@ import { AppError } from '../utils/appError';
 import { getSoftDeletedSets } from '../utils/restoreBinFilter';
 import { purgeUnitPermanently } from '../utils/permanentDeleteHelper';
 import { emailService } from '../services/email.service';
+import { smsService } from '../services/sms.service';
 import { assertUnitLimit } from '../utils/companyLimits';
 import {
   getNewYorkDate,
@@ -1356,6 +1357,11 @@ export class UnitController {
       if (companyId && normEmail && !existingTenant) {
         emailService.sendTenantWelcomeEmail(companyId, result.tenant, rawPassword).catch((err) => {
           console.error('[CreateOccupied Email Trigger] Error:', err);
+        });
+      }
+      if (companyId && !existingTenant && result.tenant?.phone) {
+        smsService.sendTenantWelcomeSms(companyId, result.tenant, rawPassword).catch((err) => {
+          console.error('[CreateOccupied SMS Trigger] Error:', err);
         });
       }
 

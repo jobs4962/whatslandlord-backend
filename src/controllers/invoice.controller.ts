@@ -6,6 +6,7 @@ import { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import { env } from '../config/env';
 import { createNotification } from '../services/notification.helper';
 import { emailService } from '../services/email.service';
+import { smsService } from '../services/sms.service';
 import { getNewYorkDateStr } from '../services/billingAutomation.service';
 import {
   getSoftDeletedSets,
@@ -218,6 +219,9 @@ class InvoiceController {
         emailService.sendInvoiceGeneratedEmail(companyId, invoice).catch((err) => {
           console.error('[Invoice Created Email Trigger] Error:', err);
         });
+        smsService.sendInvoiceGeneratedSms(companyId, invoice).catch((err) => {
+          console.error('[Invoice Created SMS Trigger] Error:', err);
+        });
       }
 
       return sendSuccess({
@@ -261,6 +265,9 @@ class InvoiceController {
       if (companyId && invoice.tenantId && invoice.tenantId !== 'default' && status === 'Sent') {
         emailService.sendInvoiceGeneratedEmail(companyId, invoice).catch((err) => {
           console.error('[Invoice Update/Sent Email Trigger] Error:', err);
+        });
+        smsService.sendInvoiceGeneratedSms(companyId, invoice).catch((err) => {
+          console.error('[Invoice Update/Sent SMS Trigger] Error:', err);
         });
       }
 

@@ -5,6 +5,9 @@ const client_1 = require("@prisma/client");
 const tenantContext_1 = require("../utils/tenantContext");
 const prismaRaw = new client_1.PrismaClient({
     log: process.env.NODE_ENV === 'development' ? ['query', 'error', 'warn'] : ['error'],
+    // Only read when explicitly selected, so user queries (login etc.) keep working
+    // on a database where the users.language column has not been added yet.
+    omit: { user: { language: true } },
 });
 exports.prisma = prismaRaw.$extends({
     query: {

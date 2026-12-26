@@ -8,6 +8,7 @@ import cloudinary from '../config/cloudinary.js';
 import { getManagerCompanyId } from '../utils/companyHelper.js';
 import { ensureRole } from '../utils/roleHelper.js';
 import { emailService } from '../services/email.service';
+import { smsService } from '../services/sms.service';
 import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter.js';
 import { purgeTenantPermanently } from '../utils/permanentDeleteHelper.js';
 
@@ -272,6 +273,11 @@ export class TenantController {
       if (companyId && email) {
         emailService.sendTenantWelcomeEmail(companyId, tenant, password).catch((err) => {
           console.error('[Tenant Registration Email Trigger] Error:', err);
+        });
+      }
+      if (companyId && tenant?.phone) {
+        smsService.sendTenantWelcomeSms(companyId, tenant, password).catch((err) => {
+          console.error('[Tenant Registration SMS Trigger] Error:', err);
         });
       }
 

@@ -5,6 +5,7 @@ import { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import { AppError } from '../utils/appError';
 import prisma from '../config/database';
 import { emailService } from '../services/email.service';
+import { smsService } from '../services/sms.service';
 
 export class LeaseController {
   async getAll(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -57,6 +58,9 @@ export class LeaseController {
       if (companyId && lease?.id) {
         emailService.sendLeaseCreatedEmail(companyId, lease.id).catch((err) => {
           console.error('[Lease Created Email Trigger] Error:', err);
+        });
+        smsService.sendLeaseCreatedSms(companyId, lease.id).catch((err) => {
+          console.error('[Lease Created SMS Trigger] Error:', err);
         });
       }
 

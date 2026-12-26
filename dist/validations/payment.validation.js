@@ -13,6 +13,7 @@ const paymentMethodEnum = zod_1.z.enum([
     'Check',
     'MoneyOrder',
     'Zelle',
+    'CashApp',
     'Offline',
     'Offline_Partial',
     'Offline (Partial)',

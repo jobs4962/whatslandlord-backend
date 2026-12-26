@@ -9,6 +9,7 @@ const apiResponse_1 = require("../utils/apiResponse");
 const appError_1 = require("../utils/appError");
 const database_1 = __importDefault(require("../config/database"));
 const email_service_1 = require("../services/email.service");
+const sms_service_1 = require("../services/sms.service");
 class LeaseController {
     async getAll(req, res, next) {
         try {
@@ -58,6 +59,9 @@ class LeaseController {
             if (companyId && lease?.id) {
                 email_service_1.emailService.sendLeaseCreatedEmail(companyId, lease.id).catch((err) => {
                     console.error('[Lease Created Email Trigger] Error:', err);
+                });
+                sms_service_1.smsService.sendLeaseCreatedSms(companyId, lease.id).catch((err) => {
+                    console.error('[Lease Created SMS Trigger] Error:', err);
                 });
             }
             return (0, apiResponse_1.sendSuccess)({ res, statusCode: 201, data: lease });

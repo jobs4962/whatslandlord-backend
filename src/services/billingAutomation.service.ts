@@ -1,5 +1,6 @@
 import prisma from '../config/database';
 import { emailService } from './email.service';
+import { smsService } from './sms.service';
 import {
   getSoftDeletedSets,
   isDeletedUnitRecord,
@@ -212,10 +213,13 @@ async function generateInvoicesForLeaseRecord(
       createdCount += 1;
       console.log(`[Auto-Billing (NY)] Created invoice for ${tenantName} for cycle date ${billingDateStr} (amount: $${invoiceAmount})`);
 
-      // Send invoice email only for current-month invoices (skip backdated catch-up months)
+      // Send invoice email & SMS only for current-month invoices (skip backdated catch-up months)
       if (lease.companyId && createdInvoice.tenantId && billingYearMonth === currentYearMonth) {
         emailService.sendInvoiceGeneratedEmail(lease.companyId, createdInvoice).catch((err) => {
           console.error('[Auto-Billing Invoice Email Trigger] Error:', err);
+        });
+        smsService.sendInvoiceGeneratedSms(lease.companyId, createdInvoice).catch((err) => {
+          console.error('[Auto-Billing Invoice SMS Trigger] Error:', err);
         });
       }
     }

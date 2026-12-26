@@ -17,9 +17,29 @@ const companyHelper_js_1 = require("./utils/companyHelper.js");
 const billingAutomation_service_1 = require("./services/billingAutomation.service");
 const tier4Billing_service_1 = require("./services/tier4Billing.service");
 const invoiceReconciliation_service_1 = require("./services/invoiceReconciliation.service");
+/**
+ * Lets rent_payments.paymentMethod accept 'CashApp'. The new value is appended to whatever
+ * the column already allows, so no existing value or row is changed. Runs once, then skips.
+ */
+async function ensureCashAppPaymentMethod() {
+    try {
+        const rows = await database_1.default.$queryRawUnsafe(`SELECT CAST(COLUMN_TYPE AS CHAR) AS columnType FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'rent_payments' AND COLUMN_NAME = 'paymentMethod'`);
+        const columnType = String(rows?.[0]?.columnType || '');
+        if (!/^enum\(.+\)$/i.test(columnType) || columnType.includes("'CashApp'"))
+            return;
+        const newType = `${columnType.slice(0, -1)},'CashApp')`;
+        await database_1.default.$executeRawUnsafe(`ALTER TABLE rent_payments MODIFY COLUMN paymentMethod ${newType} NOT NULL DEFAULT 'ACH'`);
+        logger_1.logger.info('✅ Cash App payment method enabled in database.');
+    }
+    catch (e) {
+        logger_1.logger.warn(`Cash App payment method DDL warning: ${e.message}`);
+    }
+}
 async function bootstrapDb() {
     try {
         logger_1.logger.info('⚙️ Bootstrapping database schema with new columns...');
+        await ensureCashAppPaymentMethod();
         const ownerCols = [
             'ALTER TABLE owner_documents ADD COLUMN ownerId VARCHAR(191) NULL;',
             'ALTER TABLE owner_documents ADD COLUMN propertyId VARCHAR(191) NULL;',

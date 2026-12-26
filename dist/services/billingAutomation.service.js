@@ -13,6 +13,7 @@ exports.generateAutoInvoices = generateAutoInvoices;
 exports.generateAutoLateFees = generateAutoLateFees;
 const database_1 = __importDefault(require("../config/database"));
 const email_service_1 = require("./email.service");
+const sms_service_1 = require("./sms.service");
 const restoreBinFilter_1 = require("../utils/restoreBinFilter");
 // Helper function to get YYYY-MM-DD in America/New_York timezone
 function getNewYorkDateStr(input) {
@@ -180,10 +181,13 @@ async function generateInvoicesForLeaseRecord(lease, today, softDeleted, suppres
             existingYearMonths.add(billingYearMonth);
             createdCount += 1;
             console.log(`[Auto-Billing (NY)] Created invoice for ${tenantName} for cycle date ${billingDateStr} (amount: $${invoiceAmount})`);
-            // Send invoice email only for current-month invoices (skip backdated catch-up months)
+            // Send invoice email & SMS only for current-month invoices (skip backdated catch-up months)
             if (lease.companyId && createdInvoice.tenantId && billingYearMonth === currentYearMonth) {
                 email_service_1.emailService.sendInvoiceGeneratedEmail(lease.companyId, createdInvoice).catch((err) => {
                     console.error('[Auto-Billing Invoice Email Trigger] Error:', err);
+                });
+                sms_service_1.smsService.sendInvoiceGeneratedSms(lease.companyId, createdInvoice).catch((err) => {
+                    console.error('[Auto-Billing Invoice SMS Trigger] Error:', err);
                 });
             }
         }

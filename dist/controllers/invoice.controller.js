@@ -9,6 +9,7 @@ const apiResponse_1 = require("../utils/apiResponse");
 const env_1 = require("../config/env");
 const notification_helper_1 = require("../services/notification.helper");
 const email_service_1 = require("../services/email.service");
+const sms_service_1 = require("../services/sms.service");
 const billingAutomation_service_1 = require("../services/billingAutomation.service");
 const restoreBinFilter_1 = require("../utils/restoreBinFilter");
 const invoiceReconciliation_service_1 = require("../services/invoiceReconciliation.service");
@@ -203,6 +204,9 @@ class InvoiceController {
                 email_service_1.emailService.sendInvoiceGeneratedEmail(companyId, invoice).catch((err) => {
                     console.error('[Invoice Created Email Trigger] Error:', err);
                 });
+                sms_service_1.smsService.sendInvoiceGeneratedSms(companyId, invoice).catch((err) => {
+                    console.error('[Invoice Created SMS Trigger] Error:', err);
+                });
             }
             return (0, apiResponse_1.sendSuccess)({
                 res,
@@ -243,6 +247,9 @@ class InvoiceController {
             if (companyId && invoice.tenantId && invoice.tenantId !== 'default' && status === 'Sent') {
                 email_service_1.emailService.sendInvoiceGeneratedEmail(companyId, invoice).catch((err) => {
                     console.error('[Invoice Update/Sent Email Trigger] Error:', err);
+                });
+                sms_service_1.smsService.sendInvoiceGeneratedSms(companyId, invoice).catch((err) => {
+                    console.error('[Invoice Update/Sent SMS Trigger] Error:', err);
                 });
             }
             return (0, apiResponse_1.sendSuccess)({

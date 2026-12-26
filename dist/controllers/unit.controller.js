@@ -12,6 +12,7 @@ const appError_1 = require("../utils/appError");
 const restoreBinFilter_1 = require("../utils/restoreBinFilter");
 const permanentDeleteHelper_1 = require("../utils/permanentDeleteHelper");
 const email_service_1 = require("../services/email.service");
+const sms_service_1 = require("../services/sms.service");
 const companyLimits_1 = require("../utils/companyLimits");
 const billingAutomation_service_1 = require("../services/billingAutomation.service");
 function normalizeUnitStatus(status) {
@@ -1215,6 +1216,11 @@ class UnitController {
             if (companyId && normEmail && !existingTenant) {
                 email_service_1.emailService.sendTenantWelcomeEmail(companyId, result.tenant, rawPassword).catch((err) => {
                     console.error('[CreateOccupied Email Trigger] Error:', err);
+                });
+            }
+            if (companyId && !existingTenant && result.tenant?.phone) {
+                sms_service_1.smsService.sendTenantWelcomeSms(companyId, result.tenant, rawPassword).catch((err) => {
+                    console.error('[CreateOccupied SMS Trigger] Error:', err);
                 });
             }
             return (0, apiResponse_1.sendSuccess)({ res, statusCode: 201, data: result });

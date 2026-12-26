@@ -12,6 +12,7 @@ const cloudinary_js_1 = __importDefault(require("../config/cloudinary.js"));
 const companyHelper_js_1 = require("../utils/companyHelper.js");
 const roleHelper_js_1 = require("../utils/roleHelper.js");
 const email_service_1 = require("../services/email.service");
+const sms_service_1 = require("../services/sms.service");
 const restoreBinFilter_js_1 = require("../utils/restoreBinFilter.js");
 const permanentDeleteHelper_js_1 = require("../utils/permanentDeleteHelper.js");
 class TenantController {
@@ -226,6 +227,11 @@ class TenantController {
             if (companyId && email) {
                 email_service_1.emailService.sendTenantWelcomeEmail(companyId, tenant, password).catch((err) => {
                     console.error('[Tenant Registration Email Trigger] Error:', err);
+                });
+            }
+            if (companyId && tenant?.phone) {
+                sms_service_1.smsService.sendTenantWelcomeSms(companyId, tenant, password).catch((err) => {
+                    console.error('[Tenant Registration SMS Trigger] Error:', err);
                 });
             }
             return (0, apiResponse_js_1.sendSuccess)({ res, statusCode: 201, data: tenant });

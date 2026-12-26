@@ -14,32 +14,8 @@ export class IntegrationService {
 
     const activeIntegrationsMap = new Map(dbIntegrations.map(i => [i.provider, i]));
 
-    // We support TWILIO, WHATSAPP, STRIPE, AUTHORIZE_NET, and RAZORPAY
+    // Global SENDGRID & TWILIO are managed via platform .env; WHATSAPP hidden from Manager marketplace
     return [
-      {
-        id: 'int-twilio',
-        name: 'Twilio SMS',
-        provider: 'TWILIO',
-        category: 'Communications',
-        description: 'Configure Twilio to send tenant notices, announcements, and booking alerts via SMS.',
-        logo: '💬',
-        status: activeIntegrationsMap.get('TWILIO')?.status || 'Inactive',
-        accountSid: activeIntegrationsMap.get('TWILIO')?.accountSid || '',
-        senderId: activeIntegrationsMap.get('TWILIO')?.senderId || '',
-        hasToken: !!activeIntegrationsMap.get('TWILIO')?.encryptedAuthToken,
-      },
-      {
-        id: 'int-whatsapp',
-        name: 'WhatsApp Business (Meta API)',
-        provider: 'WHATSAPP',
-        category: 'Communications',
-        description: 'Configure Meta Cloud API to broadcast automated messages directly to tenant WhatsApp accounts.',
-        logo: '📱',
-        status: activeIntegrationsMap.get('WHATSAPP')?.status || 'Inactive',
-        accountSid: activeIntegrationsMap.get('WHATSAPP')?.accountSid || '', // Phone Number ID
-        senderId: activeIntegrationsMap.get('WHATSAPP')?.senderId || '', // Business Account ID
-        hasToken: !!activeIntegrationsMap.get('WHATSAPP')?.encryptedAuthToken,
-      },
       {
         id: 'int-stripe',
         name: 'Stripe Payments',

@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.authService = exports.AuthService = void 0;
+exports.authService = exports.AuthService = exports.SUPPORTED_LANGUAGES = void 0;
 exports.computeCompanySubscriptionState = computeCompanySubscriptionState;
 const bcrypt_1 = __importDefault(require("bcrypt"));
 const database_1 = __importDefault(require("../config/database"));
@@ -77,7 +77,28 @@ function computeCompanySubscriptionState(compObj) {
         graceEndsAt: compObj.graceEndsAt || null,
     };
 }
+exports.SUPPORTED_LANGUAGES = ['en', 'es', 'de'];
 class AuthService {
+    /** null = user never chose a language; undefined = preference could not be read. */
+    async getLanguage(userId) {
+        try {
+            const row = await database_1.default.user.findUnique({ where: { id: userId }, select: { language: true } });
+            return row?.language ?? null;
+        }
+        catch {
+            return undefined; // A display preference must never block login
+        }
+    }
+    async updateLanguage(userId, language) {
+        if (!userId) {
+            throw new appError_1.AppError('Authentication credentials are required.', 401, 'UNAUTHORIZED');
+        }
+        if (typeof language !== 'string' || !exports.SUPPORTED_LANGUAGES.includes(language)) {
+            throw new appError_1.AppError('Unsupported language.', 400, 'BAD_REQUEST');
+        }
+        await database_1.default.user.update({ where: { id: userId }, data: { language }, select: { id: true } });
+        return { language };
+    }
     async login(email, pass) {
         let user = await database_1.default.user.findUnique({
             where: { email },
@@ -151,6 +172,7 @@ class AuthService {
                 lastName: user.lastName,
                 roleId: user.roleId,
                 roleName: finalRoleName,
+                language: await this.getLanguage(user.id),
                 isPrimary,
                 permissions: permissionsList,
                 companyId: user.companyId,
@@ -199,6 +221,7 @@ class AuthService {
         }
         return {
             ...subState,
+            language: await this.getLanguage(user.id),
             forceLogout: false,
         };
     }
