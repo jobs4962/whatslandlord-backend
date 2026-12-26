@@ -32,7 +32,7 @@ class MoveOutService {
                     (l.propertyId && (softDeleted.properties.has(l.propertyId) || softDeleted.inactiveProperties.has(l.propertyId))) ||
                     (l.unitId && softDeleted.units.has(l.unitId)) ||
                     (l.tenantId && softDeleted.tenants.has(l.tenantId)) ||
-                    l.unit?.status === 'Deleted' ||
+                    String(l.unit?.status || '') === 'Deleted' ||
                     ['Inactive', 'Deleted'].includes(String(l.unit?.property?.status || ''))) {
                     continue;
                 }
