@@ -1,15 +1,18 @@
 import prisma from '../config/database';
 import { MoveOutStatus, LeaseStatus, UnitStatus, TenantStatus, DamageDecision } from '@prisma/client';
 import { getValidUserId } from '../utils/auditHelper';
+import { getSoftDeletedSets } from '../utils/restoreBinFilter';
 
 export class MoveOutService {
   async getAllMoveOuts(companyId?: string, status?: string) {
-    // 1. Auto-sync any Lease with Terminated / Ended / Expired status without a MoveOut record
+    const softDeleted = await getSoftDeletedSets(companyId);
+
+    // 1. Auto-sync only Terminated or Renewal-Rejected leases (never Ended/Expired/Cancelled or soft-deleted records)
     try {
       const leasesWithoutMoveOut = await prisma.lease.findMany({
         where: {
           moveOut: null,
-          status: { in: ['Terminated', 'Ended', 'Expired', 'Cancelled'] as any },
+          status: { in: ['Terminated', 'Expired'] as any },
           ...(companyId
             ? {
                 OR: [
@@ -19,12 +22,23 @@ export class MoveOutService {
               }
             : {}),
         },
-        include: { unit: true, renewal: true },
+        include: { unit: { include: { property: true } }, renewal: true },
       });
 
       for (const l of leasesWithoutMoveOut) {
-        // Skip Expired leases that were renewed (ACCEPTED) so active renewed tenants don't get auto Move-Outs
-        if (String(l.status) === 'Expired' && l.renewal && String(l.renewal.status).toUpperCase() === 'ACCEPTED') {
+        if (
+          softDeleted.leases.has(l.id) ||
+          (l.propertyId && (softDeleted.properties.has(l.propertyId) || softDeleted.inactiveProperties.has(l.propertyId))) ||
+          (l.unitId && softDeleted.units.has(l.unitId)) ||
+          (l.tenantId && softDeleted.tenants.has(l.tenantId)) ||
+          String(l.unit?.status || '') === 'Deleted' ||
+          ['Inactive', 'Deleted'].includes(String(l.unit?.property?.status || ''))
+        ) {
+          continue;
+        }
+        const isTerminated = String(l.status) === 'Terminated';
+        const isRenewalRejected = Boolean(l.renewal && String(l.renewal.status).toUpperCase() === 'REJECTED');
+        if (!isTerminated && !isRenewalRejected) {
           continue;
         }
         await prisma.moveOut.create({
@@ -53,8 +67,23 @@ export class MoveOutService {
         }
       : {};
 
+    const filterActiveMoveOuts = (list: any[]) =>
+      (list || []).filter((m: any) => {
+        const propId = m.unit?.propertyId || m.unit?.property?.id || m.lease?.propertyId;
+        const unitId = m.unitId || m.unit?.id || m.lease?.unitId;
+        const leaseId = m.leaseId || m.lease?.id;
+        const tenantId = m.lease?.tenantId;
+        if (leaseId && softDeleted.leases.has(leaseId)) return false;
+        if (unitId && softDeleted.units.has(unitId)) return false;
+        if (tenantId && softDeleted.tenants.has(tenantId)) return false;
+        if (propId && (softDeleted.properties.has(propId) || softDeleted.inactiveProperties.has(propId))) return false;
+        if (m.unit?.status === 'Deleted') return false;
+        if (['Inactive', 'Deleted'].includes(String(m.unit?.property?.status || ''))) return false;
+        return true;
+      });
+
     try {
-      return await prisma.moveOut.findMany({
+      const results = await prisma.moveOut.findMany({
         where: {
           ...companyFilter,
           ...(status ? { status: status as any } : {}),
@@ -76,6 +105,7 @@ export class MoveOutService {
         },
         orderBy: { scheduledDate: 'asc' },
       });
+      return filterActiveMoveOuts(results);
     } catch (err: any) {
       if (err?.message?.includes('Field unit is required') || err?.message?.includes('Inconsistent query result')) {
         const rawMoveOuts = await prisma.moveOut.findMany({

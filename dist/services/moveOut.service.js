@@ -6,14 +6,16 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.moveOutService = exports.MoveOutService = void 0;
 const database_1 = __importDefault(require("../config/database"));
 const auditHelper_1 = require("../utils/auditHelper");
+const restoreBinFilter_1 = require("../utils/restoreBinFilter");
 class MoveOutService {
     async getAllMoveOuts(companyId, status) {
-        // 1. Auto-sync any Lease with Terminated / Ended / Expired status without a MoveOut record
+        const softDeleted = await (0, restoreBinFilter_1.getSoftDeletedSets)(companyId);
+        // 1. Auto-sync only Terminated or Renewal-Rejected leases (never Ended/Expired/Cancelled or soft-deleted records)
         try {
             const leasesWithoutMoveOut = await database_1.default.lease.findMany({
                 where: {
                     moveOut: null,
-                    status: { in: ['Terminated', 'Ended', 'Expired', 'Cancelled'] },
+                    status: { in: ['Terminated', 'Expired'] },
                     ...(companyId
                         ? {
                             OR: [
@@ -23,11 +25,20 @@ class MoveOutService {
                         }
                         : {}),
                 },
-                include: { unit: true, renewal: true },
+                include: { unit: { include: { property: true } }, renewal: true },
             });
             for (const l of leasesWithoutMoveOut) {
-                // Skip Expired leases that were renewed (ACCEPTED) so active renewed tenants don't get auto Move-Outs
-                if (String(l.status) === 'Expired' && l.renewal && String(l.renewal.status).toUpperCase() === 'ACCEPTED') {
+                if (softDeleted.leases.has(l.id) ||
+                    (l.propertyId && (softDeleted.properties.has(l.propertyId) || softDeleted.inactiveProperties.has(l.propertyId))) ||
+                    (l.unitId && softDeleted.units.has(l.unitId)) ||
+                    (l.tenantId && softDeleted.tenants.has(l.tenantId)) ||
+                    l.unit?.status === 'Deleted' ||
+                    ['Inactive', 'Deleted'].includes(String(l.unit?.property?.status || ''))) {
+                    continue;
+                }
+                const isTerminated = String(l.status) === 'Terminated';
+                const isRenewalRejected = Boolean(l.renewal && String(l.renewal.status).toUpperCase() === 'REJECTED');
+                if (!isTerminated && !isRenewalRejected) {
                     continue;
                 }
                 await database_1.default.moveOut.create({
@@ -55,8 +66,27 @@ class MoveOutService {
                 ],
             }
             : {};
+        const filterActiveMoveOuts = (list) => (list || []).filter((m) => {
+            const propId = m.unit?.propertyId || m.unit?.property?.id || m.lease?.propertyId;
+            const unitId = m.unitId || m.unit?.id || m.lease?.unitId;
+            const leaseId = m.leaseId || m.lease?.id;
+            const tenantId = m.lease?.tenantId;
+            if (leaseId && softDeleted.leases.has(leaseId))
+                return false;
+            if (unitId && softDeleted.units.has(unitId))
+                return false;
+            if (tenantId && softDeleted.tenants.has(tenantId))
+                return false;
+            if (propId && (softDeleted.properties.has(propId) || softDeleted.inactiveProperties.has(propId)))
+                return false;
+            if (m.unit?.status === 'Deleted')
+                return false;
+            if (['Inactive', 'Deleted'].includes(String(m.unit?.property?.status || '')))
+                return false;
+            return true;
+        });
         try {
-            return await database_1.default.moveOut.findMany({
+            const results = await database_1.default.moveOut.findMany({
                 where: {
                     ...companyFilter,
                     ...(status ? { status: status } : {}),
@@ -78,6 +108,7 @@ class MoveOutService {
                 },
                 orderBy: { scheduledDate: 'asc' },
             });
+            return filterActiveMoveOuts(results);
         }
         catch (err) {
             if (err?.message?.includes('Field unit is required') || err?.message?.includes('Inconsistent query result')) {
