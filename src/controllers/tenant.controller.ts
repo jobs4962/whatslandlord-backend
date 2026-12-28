@@ -169,36 +169,7 @@ export class TenantController {
         const normEmail = email.trim().toLowerCase();
         const existingTenant = await prisma.tenant.findFirst({ where: { email: normEmail } });
         if (existingTenant) {
-          const updatedTenant = await (prisma.tenant.update as any)({
-            where: { id: existingTenant.id },
-            data: {
-              unitId: unitId || existingTenant.unitId,
-              firstName: firstName || existingTenant.firstName,
-              lastName: lastName || existingTenant.lastName,
-              phone: phone || existingTenant.phone,
-              status: 'Active',
-              dob: dob || existingTenant.dob,
-              nationality: nationality || existingTenant.nationality,
-              idType: idType || existingTenant.idType,
-              idNumber: idNumber || existingTenant.idNumber,
-              emergencyName: emergencyName || existingTenant.emergencyName,
-              emergencyRelationship: emergencyRelationship || existingTenant.emergencyRelationship,
-              emergencyPhone: emergencyPhone || existingTenant.emergencyPhone,
-              employer: employer || existingTenant.employer,
-              position: position || existingTenant.position,
-              monthlyIncome: monthlyIncome ? Number(monthlyIncome) : existingTenant.monthlyIncome,
-              employmentStatus: employmentStatus || existingTenant.employmentStatus,
-              currentAddress: currentAddress || existingTenant.currentAddress,
-              preferredName: preferredName || (existingTenant as any).preferredName,
-              altPhone: altPhone || (existingTenant as any).altPhone,
-              moveInDate: moveInDate || (existingTenant as any).moveInDate,
-              invoiceStartDate: invoiceStartDate || (existingTenant as any).invoiceStartDate,
-              gender: gender || (existingTenant as any).gender,
-              previousBalance: previousBalance !== undefined ? (previousBalance ? Number(previousBalance) : 0) : (existingTenant as any).previousBalance,
-              openingBalance: openingBalance !== undefined ? (openingBalance ? Number(openingBalance) : 0) : (existingTenant as any).openingBalance,
-            },
-          });
-          return sendSuccess({ res, statusCode: 200, data: updatedTenant });
+          throw new AppError('Email address is already registered.', 400, 'DUPLICATE_EMAIL');
         }
 
         const existingUser = await prisma.user.findFirst({ where: { email: normEmail } });

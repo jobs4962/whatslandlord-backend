@@ -407,12 +407,13 @@ class PortalController {
             if (!tenant) {
                 throw new Error('Tenant profile not found.');
             }
-            const optedIn = Boolean(req.body?.smsOptIn);
+            const rawOptIn = req.body?.smsOptIn;
+            const optedIn = rawOptIn === true || rawOptIn === 'true' || rawOptIn === 1 || rawOptIn === '1';
             const consentSource = String(req.body?.consentSource || 'tenant_profile');
             await (0, smsConsentHelper_1.recordSmsConsent)({
                 tenantId: tenant.id,
                 companyId: tenant.companyId,
-                phoneNumber: req.body?.phoneNumber || tenant.phone || null,
+                phoneNumber: tenant.phone || null,
                 optedIn,
                 consentSource,
             });

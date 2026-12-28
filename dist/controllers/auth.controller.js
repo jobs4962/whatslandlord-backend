@@ -377,11 +377,13 @@ class AuthController {
                 return { tenant, lead };
             });
             if (result.tenant?.id) {
+                const rawOptIn = req.body?.smsOptIn;
+                const optedIn = rawOptIn === true || rawOptIn === 'true' || rawOptIn === 1 || rawOptIn === '1';
                 await (0, smsConsentHelper_1.recordSmsConsent)({
                     tenantId: result.tenant.id,
                     companyId,
                     phoneNumber: result.tenant.phone || phone || null,
-                    optedIn: Boolean(req.body?.smsOptIn),
+                    optedIn,
                     consentSource: req.body?.consentSource || 'tenant_signup',
                 }).catch((err) => {
                     console.error('[Tenant Signup SMS Consent Record] Error:', err);
