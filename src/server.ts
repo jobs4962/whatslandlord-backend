@@ -11,6 +11,7 @@ import { autoHealMissingCompanyIds } from './utils/companyHelper.js';
 import { generateAutoInvoices, generateAutoLateFees } from './services/billingAutomation.service';
 import { processTier4SaaSBilling } from './services/tier4Billing.service';
 import { ensurePaymentAllocationsTable } from './services/invoiceReconciliation.service';
+import { ensureSmsConsentTables } from './utils/smsConsentHelper';
 
 /**
  * Lets rent_payments.paymentMethod accept 'CashApp'. The new value is appended to whatever
@@ -228,6 +229,7 @@ async function bootstrapDb() {
     // Note: Automatic startup hard-deletes for orphaned leases, move_outs, move_ins, and rent_payments are disabled
     // to prevent accidental silent data loss on restart.
     await ensurePaymentAllocationsTable();
+    await ensureSmsConsentTables();
 
     logger.info('✅ Database schema bootstrap completed.');
   } catch (error) {

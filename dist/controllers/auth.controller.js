@@ -11,6 +11,7 @@ const apiResponse_1 = require("../utils/apiResponse");
 const database_1 = __importDefault(require("../config/database"));
 const appError_1 = require("../utils/appError");
 const roleHelper_1 = require("../utils/roleHelper");
+const smsConsentHelper_1 = require("../utils/smsConsentHelper");
 const bcrypt_1 = __importDefault(require("bcrypt"));
 class AuthController {
     async login(req, res, next) {
@@ -375,6 +376,17 @@ class AuthController {
                 });
                 return { tenant, lead };
             });
+            if (result.tenant?.id) {
+                await (0, smsConsentHelper_1.recordSmsConsent)({
+                    tenantId: result.tenant.id,
+                    companyId,
+                    phoneNumber: result.tenant.phone || phone || null,
+                    optedIn: Boolean(req.body?.smsOptIn),
+                    consentSource: req.body?.consentSource || 'tenant_signup',
+                }).catch((err) => {
+                    console.error('[Tenant Signup SMS Consent Record] Error:', err);
+                });
+            }
             return (0, apiResponse_1.sendSuccess)({ res, statusCode: 201, data: result, message: 'Tenant signup and application submitted successfully.' });
         }
         catch (error) {

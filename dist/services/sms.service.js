@@ -5,6 +5,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.smsService = exports.SmsService = void 0;
 const database_1 = __importDefault(require("../config/database"));
+const smsConsentHelper_1 = require("../utils/smsConsentHelper");
 function normalizePhoneNumber(raw) {
     if (!raw)
         return null;
@@ -76,6 +77,11 @@ class SmsService {
         try {
             if (!tenant?.phone)
                 return { success: false, reason: 'Tenant has no phone number.' };
+            const consented = await (0, smsConsentHelper_1.hasActiveSmsConsent)(tenant.id);
+            if (!consented) {
+                console.log(`[Twilio SMS] Tenant ${tenant.id} has not opted in to SMS. Skipping Welcome SMS.`);
+                return { success: false, reason: 'Tenant has not opted in to SMS notifications.' };
+            }
             const company = companyId
                 ? await database_1.default.company.findUnique({ where: { id: companyId }, select: { name: true } }).catch(() => null)
                 : null;
@@ -110,6 +116,11 @@ class SmsService {
             if (!lease?.tenant?.phone) {
                 return { success: false, reason: 'Lease tenant has no phone number.' };
             }
+            const consented = await (0, smsConsentHelper_1.hasActiveSmsConsent)(lease.tenant.id);
+            if (!consented) {
+                console.log(`[Twilio SMS] Tenant ${lease.tenant.id} has not opted in to SMS. Skipping Lease Created SMS.`);
+                return { success: false, reason: 'Tenant has not opted in to SMS notifications.' };
+            }
             const unitLabel = lease.unit?.unitNumber ? `Unit ${String(lease.unit.unitNumber).replace(/^unit\s+/i, '').trim()}` : 'your unit';
             const propertyName = lease.property?.name || 'your property';
             const rent = Number(lease.rentAmount || 0).toLocaleString();
@@ -132,10 +143,15 @@ class SmsService {
             }
             const tenant = await database_1.default.tenant.findFirst({
                 where: { id: invoice.tenantId, companyId },
-                select: { firstName: true, phone: true },
+                select: { id: true, firstName: true, phone: true },
             });
             if (!tenant?.phone) {
                 return { success: false, reason: 'Invoice tenant has no phone number.' };
+            }
+            const consented = await (0, smsConsentHelper_1.hasActiveSmsConsent)(tenant.id);
+            if (!consented) {
+                console.log(`[Twilio SMS] Tenant ${tenant.id} has not opted in to SMS. Skipping Invoice SMS.`);
+                return { success: false, reason: 'Tenant has not opted in to SMS notifications.' };
             }
             const amount = Number(invoice.balance ?? invoice.amount ?? 0).toLocaleString();
             const dueDate = invoice.dueDate ? String(invoice.dueDate).split('T')[0] : 'N/A';

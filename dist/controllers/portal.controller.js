@@ -45,6 +45,7 @@ const billingAutomation_service_1 = require("../services/billingAutomation.servi
 const restoreBinFilter_1 = require("../utils/restoreBinFilter");
 const companyLimits_1 = require("../utils/companyLimits");
 const tier4Billing_service_1 = require("../services/tier4Billing.service");
+const smsConsentHelper_1 = require("../utils/smsConsentHelper");
 class PortalController {
     // --- Helper to get tenant for logged in user ---
     async getTenantForUser(req) {
@@ -381,6 +382,45 @@ class PortalController {
                     unitNumber: tenant.unit ? `Unit ${tenant.unit.unitNumber}` : 'Unassigned',
                     emergencyContact: 'Emergency Contact Available',
                 },
+            });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    async getTenantSmsConsent(req, res, next) {
+        try {
+            const tenant = await this.getTenantForUser(req);
+            if (!tenant) {
+                return (0, apiResponse_1.sendSuccess)({ res, data: { smsOptIn: false, history: [] } });
+            }
+            const status = await (0, smsConsentHelper_1.getSmsConsentStatus)(tenant.id);
+            return (0, apiResponse_1.sendSuccess)({ res, data: status });
+        }
+        catch (error) {
+            next(error);
+        }
+    }
+    async updateTenantSmsConsent(req, res, next) {
+        try {
+            const tenant = await this.getTenantForUser(req);
+            if (!tenant) {
+                throw new Error('Tenant profile not found.');
+            }
+            const optedIn = Boolean(req.body?.smsOptIn);
+            const consentSource = String(req.body?.consentSource || 'tenant_profile');
+            await (0, smsConsentHelper_1.recordSmsConsent)({
+                tenantId: tenant.id,
+                companyId: tenant.companyId,
+                phoneNumber: req.body?.phoneNumber || tenant.phone || null,
+                optedIn,
+                consentSource,
+            });
+            const status = await (0, smsConsentHelper_1.getSmsConsentStatus)(tenant.id);
+            return (0, apiResponse_1.sendSuccess)({
+                res,
+                data: status,
+                message: optedIn ? 'SMS notifications enabled.' : 'SMS notifications disabled.',
             });
         }
         catch (error) {

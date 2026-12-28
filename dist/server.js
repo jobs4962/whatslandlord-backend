@@ -17,6 +17,7 @@ const companyHelper_js_1 = require("./utils/companyHelper.js");
 const billingAutomation_service_1 = require("./services/billingAutomation.service");
 const tier4Billing_service_1 = require("./services/tier4Billing.service");
 const invoiceReconciliation_service_1 = require("./services/invoiceReconciliation.service");
+const smsConsentHelper_1 = require("./utils/smsConsentHelper");
 /**
  * Lets rent_payments.paymentMethod accept 'CashApp'. The new value is appended to whatever
  * the column already allows, so no existing value or row is changed. Runs once, then skips.
@@ -213,6 +214,7 @@ async function bootstrapDb() {
         // Note: Automatic startup hard-deletes for orphaned leases, move_outs, move_ins, and rent_payments are disabled
         // to prevent accidental silent data loss on restart.
         await (0, invoiceReconciliation_service_1.ensurePaymentAllocationsTable)();
+        await (0, smsConsentHelper_1.ensureSmsConsentTables)();
         logger_1.logger.info('✅ Database schema bootstrap completed.');
     }
     catch (error) {

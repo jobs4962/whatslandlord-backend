@@ -1,4 +1,5 @@
 import prisma from '../config/database';
+import { hasActiveSmsConsent } from '../utils/smsConsentHelper';
 
 function normalizePhoneNumber(raw?: string | null): string | null {
   if (!raw) return null;
@@ -79,6 +80,11 @@ export class SmsService {
   async sendTenantWelcomeSms(companyId: string, tenant: any, rawPassword?: string) {
     try {
       if (!tenant?.phone) return { success: false, reason: 'Tenant has no phone number.' };
+      const consented = await hasActiveSmsConsent(tenant.id);
+      if (!consented) {
+        console.log(`[Twilio SMS] Tenant ${tenant.id} has not opted in to SMS. Skipping Welcome SMS.`);
+        return { success: false, reason: 'Tenant has not opted in to SMS notifications.' };
+      }
       const company = companyId
         ? await prisma.company.findUnique({ where: { id: companyId }, select: { name: true } }).catch(() => null)
         : null;
@@ -114,6 +120,11 @@ export class SmsService {
       if (!lease?.tenant?.phone) {
         return { success: false, reason: 'Lease tenant has no phone number.' };
       }
+      const consented = await hasActiveSmsConsent(lease.tenant.id);
+      if (!consented) {
+        console.log(`[Twilio SMS] Tenant ${lease.tenant.id} has not opted in to SMS. Skipping Lease Created SMS.`);
+        return { success: false, reason: 'Tenant has not opted in to SMS notifications.' };
+      }
 
       const unitLabel = lease.unit?.unitNumber ? `Unit ${String(lease.unit.unitNumber).replace(/^unit\s+/i, '').trim()}` : 'your unit';
       const propertyName = lease.property?.name || 'your property';
@@ -139,10 +150,15 @@ export class SmsService {
 
       const tenant = await prisma.tenant.findFirst({
         where: { id: invoice.tenantId, companyId },
-        select: { firstName: true, phone: true },
+        select: { id: true, firstName: true, phone: true },
       });
       if (!tenant?.phone) {
         return { success: false, reason: 'Invoice tenant has no phone number.' };
+      }
+      const consented = await hasActiveSmsConsent(tenant.id);
+      if (!consented) {
+        console.log(`[Twilio SMS] Tenant ${tenant.id} has not opted in to SMS. Skipping Invoice SMS.`);
+        return { success: false, reason: 'Tenant has not opted in to SMS notifications.' };
       }
 
       const amount = Number(invoice.balance ?? invoice.amount ?? 0).toLocaleString();

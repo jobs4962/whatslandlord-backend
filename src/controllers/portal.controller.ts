@@ -8,6 +8,7 @@ import { getNewYorkDateStr } from '../services/billingAutomation.service';
 import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter';
 import { findMatchingSaaSPlan, getCompanyUsageSummary, roundCents } from '../utils/companyLimits';
 import { syncCompanyPendingOverageInvoice } from '../services/tier4Billing.service';
+import { getSmsConsentStatus, recordSmsConsent } from '../utils/smsConsentHelper';
 
 export class PortalController {
   // --- Helper to get tenant for logged in user ---
@@ -377,6 +378,45 @@ export class PortalController {
           unitNumber: tenant.unit ? `Unit ${tenant.unit.unitNumber}` : 'Unassigned',
           emergencyContact: 'Emergency Contact Available',
         },
+      });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async getTenantSmsConsent(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      const tenant = await this.getTenantForUser(req);
+      if (!tenant) {
+        return sendSuccess({ res, data: { smsOptIn: false, history: [] } });
+      }
+      const status = await getSmsConsentStatus(tenant.id);
+      return sendSuccess({ res, data: status });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  async updateTenantSmsConsent(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      const tenant = await this.getTenantForUser(req);
+      if (!tenant) {
+        throw new Error('Tenant profile not found.');
+      }
+      const optedIn = Boolean(req.body?.smsOptIn);
+      const consentSource = String(req.body?.consentSource || 'tenant_profile');
+      await recordSmsConsent({
+        tenantId: tenant.id,
+        companyId: tenant.companyId,
+        phoneNumber: req.body?.phoneNumber || tenant.phone || null,
+        optedIn,
+        consentSource,
+      });
+      const status = await getSmsConsentStatus(tenant.id);
+      return sendSuccess({
+        res,
+        data: status,
+        message: optedIn ? 'SMS notifications enabled.' : 'SMS notifications disabled.',
       });
     } catch (error) {
       next(error);

@@ -6,6 +6,7 @@ import { sendSuccess } from '../utils/apiResponse';
 import prisma from '../config/database';
 import { AppError } from '../utils/appError';
 import { ensureRole } from '../utils/roleHelper';
+import { recordSmsConsent } from '../utils/smsConsentHelper';
 import bcrypt from 'bcrypt';
 
 export class AuthController {
@@ -437,6 +438,18 @@ export class AuthController {
 
         return { tenant, lead };
       });
+
+      if (result.tenant?.id) {
+        await recordSmsConsent({
+          tenantId: result.tenant.id,
+          companyId,
+          phoneNumber: result.tenant.phone || phone || null,
+          optedIn: Boolean(req.body?.smsOptIn),
+          consentSource: req.body?.consentSource || 'tenant_signup',
+        }).catch((err) => {
+          console.error('[Tenant Signup SMS Consent Record] Error:', err);
+        });
+      }
 
       return sendSuccess({ res, statusCode: 201, data: result, message: 'Tenant signup and application submitted successfully.' });
     } catch (error) {

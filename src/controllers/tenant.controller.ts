@@ -9,6 +9,7 @@ import { getManagerCompanyId } from '../utils/companyHelper.js';
 import { ensureRole } from '../utils/roleHelper.js';
 import { emailService } from '../services/email.service';
 import { smsService } from '../services/sms.service';
+import { recordSmsConsent } from '../utils/smsConsentHelper';
 import { getSoftDeletedSets, isDeletedUnitRecord } from '../utils/restoreBinFilter.js';
 import { purgeTenantPermanently } from '../utils/permanentDeleteHelper.js';
 
@@ -270,12 +271,30 @@ export class TenantController {
         });
       }
 
+      const smsOptInFlag =
+        req.body?.smsOptIn === true ||
+        req.body?.smsOptIn === 'true' ||
+        req.body?.smsOptIn === 1 ||
+        req.body?.smsOptIn === '1';
+
+      if (companyId && tenant?.id) {
+        await recordSmsConsent({
+          tenantId: tenant.id,
+          companyId,
+          phoneNumber: tenant.phone || phone || null,
+          optedIn: smsOptInFlag,
+          consentSource: req.body?.consentSource || 'manager_add_tenant',
+        }).catch((err) => {
+          console.error('[Tenant SMS Consent Record] Error:', err);
+        });
+      }
+
       if (companyId && email) {
         emailService.sendTenantWelcomeEmail(companyId, tenant, password).catch((err) => {
           console.error('[Tenant Registration Email Trigger] Error:', err);
         });
       }
-      if (companyId && tenant?.phone) {
+      if (companyId && tenant?.phone && smsOptInFlag) {
         smsService.sendTenantWelcomeSms(companyId, tenant, password).catch((err) => {
           console.error('[Tenant Registration SMS Trigger] Error:', err);
         });

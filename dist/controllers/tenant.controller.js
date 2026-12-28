@@ -13,6 +13,7 @@ const companyHelper_js_1 = require("../utils/companyHelper.js");
 const roleHelper_js_1 = require("../utils/roleHelper.js");
 const email_service_1 = require("../services/email.service");
 const sms_service_1 = require("../services/sms.service");
+const smsConsentHelper_1 = require("../utils/smsConsentHelper");
 const restoreBinFilter_js_1 = require("../utils/restoreBinFilter.js");
 const permanentDeleteHelper_js_1 = require("../utils/permanentDeleteHelper.js");
 class TenantController {
@@ -224,12 +225,27 @@ class TenantController {
                     },
                 });
             }
+            const smsOptInFlag = req.body?.smsOptIn === true ||
+                req.body?.smsOptIn === 'true' ||
+                req.body?.smsOptIn === 1 ||
+                req.body?.smsOptIn === '1';
+            if (companyId && tenant?.id) {
+                await (0, smsConsentHelper_1.recordSmsConsent)({
+                    tenantId: tenant.id,
+                    companyId,
+                    phoneNumber: tenant.phone || phone || null,
+                    optedIn: smsOptInFlag,
+                    consentSource: req.body?.consentSource || 'manager_add_tenant',
+                }).catch((err) => {
+                    console.error('[Tenant SMS Consent Record] Error:', err);
+                });
+            }
             if (companyId && email) {
                 email_service_1.emailService.sendTenantWelcomeEmail(companyId, tenant, password).catch((err) => {
                     console.error('[Tenant Registration Email Trigger] Error:', err);
                 });
             }
-            if (companyId && tenant?.phone) {
+            if (companyId && tenant?.phone && smsOptInFlag) {
                 sms_service_1.smsService.sendTenantWelcomeSms(companyId, tenant, password).catch((err) => {
                     console.error('[Tenant Registration SMS Trigger] Error:', err);
                 });
