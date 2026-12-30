@@ -215,7 +215,7 @@ async function recordInboundDirectSms(payload) {
     const candidates = (await database_1.default.$queryRawUnsafe(`SELECT id, companyId, phone FROM tenants
      WHERE phone IS NOT NULL AND phone != ''
      AND (REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, '+', ''), '-', ''), ' ', ''), '(', ''), ')', '') LIKE ?)
-     ORDER BY updatedAt DESC
+     ORDER BY createdAt DESC
      LIMIT 10`, `%${last10}`));
     if (!candidates || candidates.length === 0) {
         return { saved: false, reason: 'tenant_not_found' };

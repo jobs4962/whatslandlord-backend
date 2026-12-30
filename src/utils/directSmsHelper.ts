@@ -256,7 +256,7 @@ export async function recordInboundDirectSms(payload: {
     `SELECT id, companyId, phone FROM tenants
      WHERE phone IS NOT NULL AND phone != ''
      AND (REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, '+', ''), '-', ''), ' ', ''), '(', ''), ')', '') LIKE ?)
-     ORDER BY updatedAt DESC
+     ORDER BY createdAt DESC
      LIMIT 10`,
     `%${last10}`
   )) as any[];
