@@ -8,6 +8,8 @@ export interface TokenPayload {
   roleName?: string;
   companyId?: string;
   isPrimary?: boolean;
+  sid?: string;
+  exp?: number;
 }
 
 export function generateAccessToken(payload: TokenPayload): string {

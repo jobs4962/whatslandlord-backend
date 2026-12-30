@@ -5,6 +5,8 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.authService = exports.AuthService = exports.SUPPORTED_LANGUAGES = void 0;
 exports.computeCompanySubscriptionState = computeCompanySubscriptionState;
+const communicationsSessions_1 = require("./communicationsSessions");
+const node_crypto_1 = require("node:crypto");
 const bcrypt_1 = __importDefault(require("bcrypt"));
 const database_1 = __importDefault(require("../config/database"));
 const jwt_1 = require("../utils/jwt");
@@ -149,6 +151,8 @@ class AuthService {
             finalRoleName = user.companyId ? 'Property Manager' : 'Super Admin';
         }
         const payload = {
+            ...((0, communicationsSessions_1.durableSessions)() && user.companyId && finalRoleName === 'Property Manager' && isPrimary
+                ? { sid: (0, node_crypto_1.randomUUID)() } : {}),
             userId: user.id,
             email: user.email,
             roleId: user.roleId,
@@ -158,6 +162,8 @@ class AuthService {
         };
         const accessToken = (0, jwt_1.generateAccessToken)(payload);
         const refreshToken = (0, jwt_1.generateRefreshToken)(payload);
+        if (payload.sid)
+            await (0, communicationsSessions_1.recordPropertySession)((0, jwt_1.verifyRefreshToken)(refreshToken));
         let permissionsList = null;
         if (!isPrimary && user.roleId) {
             permissionsList = await database_1.default.permission.findMany({
@@ -230,7 +236,16 @@ class AuthService {
             throw new appError_1.AppError('Refresh token required.', 400, 'BAD_REQUEST');
         try {
             const decoded = (0, jwt_1.verifyRefreshToken)(token);
+            if (decoded.sid) {
+                const actor = (0, communicationsSessions_1.identity)(decoded);
+                if (!await (0, communicationsSessions_1.isPropertySessionActive)(actor)) {
+                    await (0, communicationsSessions_1.revokePropertySession)(actor);
+                    throw new appError_1.AppError('Session unavailable', 401, 'SESSION_REVOKED');
+                }
+            }
             const newAccessToken = (0, jwt_1.generateAccessToken)({
+                sid: decoded.sid,
+                isPrimary: decoded.isPrimary,
                 userId: decoded.userId,
                 email: decoded.email,
                 roleId: decoded.roleId,
@@ -240,7 +255,7 @@ class AuthService {
             return { accessToken: newAccessToken };
         }
         catch (err) {
-            throw new appError_1.AppError(err.message || 'Invalid or expired refresh token.', 401, 'UNAUTHORIZED');
+            throw new appError_1.AppError('Invalid or expired refresh token.', 401, 'UNAUTHORIZED');
         }
     }
     async changePassword(userEmail, currentPass, newPass, userId) {
@@ -269,9 +284,11 @@ class AuthService {
             throw new appError_1.AppError('Incorrect current password.', 400, 'INVALID_PASSWORD');
         }
         const hashedPassword = await bcrypt_1.default.hash(newPass, 10);
-        await database_1.default.user.update({
-            where: { id: user.id },
-            data: { passwordHash: hashedPassword },
+        await database_1.default.$transaction(async (tx) => {
+            await tx.user.update({ where: { id: user.id }, data: { passwordHash: hashedPassword } });
+            if ((0, communicationsSessions_1.durableSessions)())
+                await tx.$executeRaw `UPDATE wl_property_sessions
+        SET state='REVOKING' WHERE userId=${user.id} AND state='ACTIVE'`;
         });
         return { message: 'Password updated successfully in database.' };
     }

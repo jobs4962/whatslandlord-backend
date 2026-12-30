@@ -1,3 +1,6 @@
+import { durableSessions, identity, isPropertySessionActive, recordPropertySession,
+  revokePropertySession } from './communicationsSessions';
+import { randomUUID } from 'node:crypto';
 import bcrypt from 'bcrypt';
 import prisma from '../config/database';
 import { generateAccessToken, generateRefreshToken, verifyRefreshToken } from '../utils/jwt';
@@ -161,6 +164,8 @@ export class AuthService {
     }
 
     const payload = {
+      ...(durableSessions() && user.companyId && finalRoleName === 'Property Manager' && isPrimary
+        ? { sid: randomUUID() } : {}),
       userId: user.id,
       email: user.email,
       roleId: user.roleId,
@@ -171,6 +176,7 @@ export class AuthService {
 
     const accessToken = generateAccessToken(payload);
     const refreshToken = generateRefreshToken(payload);
+    if (payload.sid) await recordPropertySession(verifyRefreshToken(refreshToken));
 
     let permissionsList = null;
     if (!isPrimary && user.roleId) {
@@ -251,7 +257,16 @@ export class AuthService {
     if (!token) throw new AppError('Refresh token required.', 400, 'BAD_REQUEST');
     try {
       const decoded = verifyRefreshToken(token);
+      if (decoded.sid) {
+        const actor = identity(decoded);
+        if (!await isPropertySessionActive(actor)) {
+          await revokePropertySession(actor);
+          throw new AppError('Session unavailable', 401, 'SESSION_REVOKED');
+        }
+      }
       const newAccessToken = generateAccessToken({
+        sid: decoded.sid,
+        isPrimary: decoded.isPrimary,
         userId: decoded.userId,
         email: decoded.email,
         roleId: decoded.roleId,
@@ -260,7 +275,7 @@ export class AuthService {
       });
       return { accessToken: newAccessToken };
     } catch (err: any) {
-      throw new AppError(err.message || 'Invalid or expired refresh token.', 401, 'UNAUTHORIZED');
+      throw new AppError('Invalid or expired refresh token.', 401, 'UNAUTHORIZED');
     }
   }
 
@@ -295,9 +310,10 @@ export class AuthService {
 
     const hashedPassword = await bcrypt.hash(newPass, 10);
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { passwordHash: hashedPassword },
+    await prisma.$transaction(async tx => {
+      await tx.user.update({ where: { id: user.id }, data: { passwordHash: hashedPassword } });
+      if (durableSessions()) await tx.$executeRaw`UPDATE wl_property_sessions
+        SET state='REVOKING' WHERE userId=${user.id} AND state='ACTIVE'`;
     });
 
     return { message: 'Password updated successfully in database.' };

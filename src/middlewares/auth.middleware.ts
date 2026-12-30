@@ -1,3 +1,4 @@
+import { identity, isPropertySessionActive } from '../services/communicationsSessions.js';
 import { Request, Response, NextFunction } from 'express';
 import { verifyAccessToken, TokenPayload } from '../utils/jwt.js';
 import { AppError } from '../utils/appError.js';
@@ -42,6 +43,10 @@ export async function authMiddleware(req: AuthenticatedRequest, res: Response, n
   }
 
   try {
+    // A revoked durable login must not continue on non-communications endpoints.
+    if (payload.sid !== undefined && !await isPropertySessionActive(identity(payload))) {
+      return next(new AppError('Session unavailable', 403, 'SESSION_REVOKED'));
+    }
     const userRole = payload.roleName;
 
     // Enforce company subscription lock at API layer (prevents outdated/unpatched clients from bypassing trial/plan expiry)

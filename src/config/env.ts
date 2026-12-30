@@ -23,3 +23,11 @@ const envSchema = z.object({
 });
 
 export const env = envSchema.parse(process.env);
+
+// Sensitive routes cannot depend on the source tree's development defaults.
+const defaults = envSchema.parse({});
+const credentials = [env.JWT_ACCESS_SECRET, env.JWT_REFRESH_SECRET];
+export const communicationsKeysReady =
+  credentials[0] !== credentials[1] &&
+  credentials.every(value => value.trim().length > 0 &&
+    ![defaults.JWT_ACCESS_SECRET, defaults.JWT_REFRESH_SECRET].includes(value.trim()));

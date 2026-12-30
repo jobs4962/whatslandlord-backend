@@ -29,6 +29,7 @@ import companyRoutes from './company.routes';
 import restoreBinRoutes from './restoreBin.routes';
 import aiGuideRoutes from './aiGuide.routes';
 import chatRoutes from './chat.routes';
+import communicationsRoutes from './communications.routes';
 import { authMiddleware } from '../middlewares/auth.middleware';
 import { superAdminController } from '../controllers/superadmin.controller';
 
@@ -73,6 +74,7 @@ router.use('/integrations', authMiddleware, integrationRoutes);
 router.use('/restore-bin', authMiddleware, restoreBinRoutes);
 router.use('/ai-guide', aiGuideRoutes);
 router.use('/chat', chatRoutes);
+router.use('/communications', authMiddleware, communicationsRoutes);
 router.use('/', authMiddleware, secondaryRoutes);
 
 export default router;

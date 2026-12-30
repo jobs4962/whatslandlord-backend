@@ -4,6 +4,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.authMiddleware = authMiddleware;
+const communicationsSessions_js_1 = require("../services/communicationsSessions.js");
 const jwt_js_1 = require("../utils/jwt.js");
 const appError_js_1 = require("../utils/appError.js");
 const tenantContext_js_1 = require("../utils/tenantContext.js");
@@ -42,6 +43,10 @@ async function authMiddleware(req, res, next) {
         return next(new appError_js_1.AppError(error.message || 'Authentication token is invalid or expired.', 401, 'UNAUTHORIZED'));
     }
     try {
+        // A revoked durable login must not continue on non-communications endpoints.
+        if (payload.sid !== undefined && !await (0, communicationsSessions_js_1.isPropertySessionActive)((0, communicationsSessions_js_1.identity)(payload))) {
+            return next(new appError_js_1.AppError('Session unavailable', 403, 'SESSION_REVOKED'));
+        }
         const userRole = payload.roleName;
         // Enforce company subscription lock at API layer (prevents outdated/unpatched clients from bypassing trial/plan expiry)
         if (payload.companyId && userRole !== 'Super Admin' && !isSubscriptionBypassRoute(req)) {
