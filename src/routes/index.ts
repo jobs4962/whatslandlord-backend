@@ -30,6 +30,8 @@ import restoreBinRoutes from './restoreBin.routes';
 import aiGuideRoutes from './aiGuide.routes';
 import chatRoutes from './chat.routes';
 import communicationsRoutes from './communications.routes';
+import directSmsRoutes from './directSms.routes';
+import { directSmsController } from '../controllers/directSms.controller';
 import { authMiddleware } from '../middlewares/auth.middleware';
 import { superAdminController } from '../controllers/superadmin.controller';
 
@@ -44,6 +46,8 @@ router.get('/health', (req, res) => {
 });
 
 router.post('/public/wordpress-inquiry', (req, res, next) => superAdminController.createWordPressInquiry(req, res, next));
+router.post('/direct-sms/webhook/inbound', (req, res) => directSmsController.inboundWebhook(req, res));
+router.post('/direct-sms/webhook/status', (req, res) => directSmsController.statusWebhook(req, res));
 
 router.use('/auth', authRoutes);
 router.use('/company', authMiddleware, companyRoutes);
@@ -75,6 +79,7 @@ router.use('/restore-bin', authMiddleware, restoreBinRoutes);
 router.use('/ai-guide', aiGuideRoutes);
 router.use('/chat', chatRoutes);
 router.use('/communications', authMiddleware, communicationsRoutes);
+router.use('/direct-sms', authMiddleware, directSmsRoutes);
 router.use('/', authMiddleware, secondaryRoutes);
 
 export default router;

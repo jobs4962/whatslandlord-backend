@@ -35,6 +35,8 @@ const restoreBin_routes_1 = __importDefault(require("./restoreBin.routes"));
 const aiGuide_routes_1 = __importDefault(require("./aiGuide.routes"));
 const chat_routes_1 = __importDefault(require("./chat.routes"));
 const communications_routes_1 = __importDefault(require("./communications.routes"));
+const directSms_routes_1 = __importDefault(require("./directSms.routes"));
+const directSms_controller_1 = require("../controllers/directSms.controller");
 const auth_middleware_1 = require("../middlewares/auth.middleware");
 const superadmin_controller_1 = require("../controllers/superadmin.controller");
 const router = (0, express_1.Router)();
@@ -46,6 +48,8 @@ router.get('/health', (req, res) => {
     });
 });
 router.post('/public/wordpress-inquiry', (req, res, next) => superadmin_controller_1.superAdminController.createWordPressInquiry(req, res, next));
+router.post('/direct-sms/webhook/inbound', (req, res) => directSms_controller_1.directSmsController.inboundWebhook(req, res));
+router.post('/direct-sms/webhook/status', (req, res) => directSms_controller_1.directSmsController.statusWebhook(req, res));
 router.use('/auth', auth_routes_1.default);
 router.use('/company', auth_middleware_1.authMiddleware, company_routes_1.default);
 router.use('/properties', auth_middleware_1.authMiddleware, property_routes_1.default);
@@ -76,5 +80,6 @@ router.use('/restore-bin', auth_middleware_1.authMiddleware, restoreBin_routes_1
 router.use('/ai-guide', aiGuide_routes_1.default);
 router.use('/chat', chat_routes_1.default);
 router.use('/communications', auth_middleware_1.authMiddleware, communications_routes_1.default);
+router.use('/direct-sms', auth_middleware_1.authMiddleware, directSms_routes_1.default);
 router.use('/', auth_middleware_1.authMiddleware, secondary_routes_1.default);
 exports.default = router;
