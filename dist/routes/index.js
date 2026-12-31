@@ -38,6 +38,7 @@ const communications_routes_1 = __importDefault(require("./communications.routes
 const directSms_routes_1 = __importDefault(require("./directSms.routes"));
 const directSms_controller_1 = require("../controllers/directSms.controller");
 const auth_middleware_1 = require("../middlewares/auth.middleware");
+const residentSmsCare_1 = require("./residentSmsCare");
 const superadmin_controller_1 = require("../controllers/superadmin.controller");
 const router = (0, express_1.Router)();
 router.get('/health', (req, res) => {
@@ -61,6 +62,7 @@ router.use('/owners', auth_middleware_1.authMiddleware, owner_routes_1.default);
 router.use('/vendors', auth_middleware_1.authMiddleware, vendor_routes_1.default);
 router.use('/work-orders', auth_middleware_1.authMiddleware, workorder_routes_1.default);
 router.use('/dashboard', auth_middleware_1.authMiddleware, dashboard_routes_1.default);
+router.post('/portal/tenant/sms-care', auth_middleware_1.authMiddleware, residentSmsCare_1.residentSmsCare);
 router.use('/portal', auth_middleware_1.authMiddleware, portal_routes_1.default);
 router.use('/superadmin', auth_middleware_1.authMiddleware, superadmin_routes_1.default);
 router.use('/invoices', auth_middleware_1.authMiddleware, invoice_routes_1.default);

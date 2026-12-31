@@ -44,7 +44,7 @@ async function authMiddleware(req, res, next) {
     }
     try {
         // A revoked durable login must not continue on non-communications endpoints.
-        if (payload.sid !== undefined && !await (0, communicationsSessions_js_1.isPropertySessionActive)((0, communicationsSessions_js_1.identity)(payload))) {
+        if (payload.sid !== undefined && !await (0, communicationsSessions_js_1.isPropertySessionActive)((0, communicationsSessions_js_1.identity)(payload), payload.roleName)) {
             return next(new appError_js_1.AppError('Session unavailable', 403, 'SESSION_REVOKED'));
         }
         const userRole = payload.roleName;
@@ -80,7 +80,7 @@ async function authMiddleware(req, res, next) {
         let ownerId;
         let staffId;
         if (userRole === 'Tenant') {
-            const tenant = await database_js_1.default.tenant.findFirst({ where: { email: payload.email } });
+            const tenant = await database_js_1.default.tenant.findFirst({ where: { email: payload.email, companyId: payload.companyId }, select: { id: true } });
             tenantId = tenant?.id;
         }
         else if (userRole === 'Owner') {

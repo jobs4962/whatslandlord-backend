@@ -1,8 +1,11 @@
-import { completePropertyRevocation, revokePropertySession, type PropertyIdentity } from '../services/communicationsSessions';
+import { completePropertyRevocation, identity, isPropertySessionActive, revokePropertySession, type PropertyIdentity } from '../services/communicationsSessions';
+import { computeCompanySubscriptionState } from '../services/auth.service';
 import { Router } from 'express';
 import type { Response } from 'express';
 import type { AuthenticatedRequest } from '../middlewares/auth.middleware';
 import { communicationsActor } from '../services/communicationsActor';
+import prisma from '../config/database';
+import { assertChatAllowed } from '../middlewares/communication.guard';
 import { AppError } from '../utils/appError';
 
 const routes = Router();
@@ -29,6 +32,21 @@ export type CommunicationsHost = Partial<Record<Phone, ManagerHandler>> & {
   chatIsolationReady?: () => Promise<boolean>;
 };
 
+// Scope this relay to the six QA34 tenant endpoints. Leave all other host bindings intact.
+type SmsHost = Omit<CommunicationsHost, 'revokeSession'>;
+let assignedSms: SmsHost | undefined;
+function tenantHost(): SmsHost | undefined {
+  if (process.env.WL_DIRECT_TENANT_MESSAGING !== 'enabled' ||
+      process.env.WL_PROPERTY_SESSIONS !== 'durable') return undefined;
+  if (!assignedSms) {
+    const { createAssignedSmsHost } = require('../../ops/wl-assigned-sms.cjs');
+    const { managerEvidence } = require('../../ops/wl-sms-contacts.cjs');
+    const resolveDirectEvidence = process.env.WL_RESIDENT_SMS_CARE === 'enabled' ? managerEvidence() : undefined;
+    assignedSms = createAssignedSmsHost({ prisma, isPropertySessionActive, assertChatAllowed, resolveDirectEvidence });
+  }
+  return assignedSms;
+}
+
 function route(operation: {phone: Phone} | {logout: true}) {
   return async (req: AuthenticatedRequest, res: Response) => {
     res.set('Cache-Control', 'no-store');
@@ -40,19 +58,34 @@ function route(operation: {phone: Phone} | {logout: true}) {
       if (Object.keys(req.query || {}).length || !req.is('application/json') ||
           !req.body || Object.getPrototypeOf(req.body) !== Object.prototype ||
           Buffer.byteLength(JSON.stringify(req.body)) > 8192) return hold(400);
-      const host: CommunicationsHost | undefined = req.app.locals.communications;
-      if (!host || typeof host.checkSession !== 'function') return hold(503);
+      if ('logout' in operation && req.user?.roleName === 'Tenant') {
+        if (Object.keys(req.body).length) return hold(400);
+        const ref = identity(req.user);
+        if (!await isPropertySessionActive(ref, 'Tenant')) return hold(403);
+        if (!await revokePropertySession(ref) || !await completePropertyRevocation(ref)) return hold(503);
+        return res.status(200).json({state:'REVOKED'});
+      }
+      const bound: CommunicationsHost | undefined = req.app.locals.communications;
+      const relay = 'phone' in operation && Object.hasOwn(tenantSms, operation.phone) &&
+        process.env.WL_ASSIGNED_SMS === 'enabled';
+      const host = relay ? tenantHost() : bound;
       const actor = await communicationsActor(req.user);
       if ('logout' in operation) {
         if (Object.keys(req.body).length) return hold(400);
         const {sessionId,userId,companyId,roleId} = actor;
         const ref = Object.freeze({sessionId,userId,companyId,roleId});
         if (!await revokePropertySession(ref)) return hold(409);
-        if (await host.revokeSession(ref) !== true || !await completePropertyRevocation(ref)) return hold(503);
+        if (!bound) return res.status(202).json({state:'REVOKING'});
+        if (await bound.revokeSession(ref) !== true || !await completePropertyRevocation(ref)) return hold(503);
         return res.status(200).json({state:'REVOKED'});
       }
+      if (!host || typeof host.checkSession !== 'function') return hold(503);
       if (await host.checkSession(actor) !== true || actor.exp * 1000 <= Date.now()) return hold(403);
       if (actor.roleName !== 'Property Manager' || !actor.isPrimary) return hold(403);
+      if (relay && bound) {
+        if (await bound.checkSession(actor) !== true) return hold(403);
+        if (await bound.chatIsolationReady?.() !== true) return hold(503);
+      }
       const key = operation.phone;
       if ((key === 'contact' || key === 'confirm') && req.body.contactType !== 'tenant') return hold(400);
       if (key.startsWith('sms') &&
@@ -76,5 +109,8 @@ for (const key of Object.keys(phone) as (keyof typeof phone)[]) {
 for (const key of Object.keys(tenantSms) as (keyof typeof tenantSms)[]) {
   routes.post('/tenant/sms/' + tenantSms[key], route({phone: key}));
 }
+// Never expose these under an unauthenticated root. Keep the existing voice host.
+const { mountNumberOrders } = require('../../ops/wl-number-router.cjs');
+mountNumberOrders(routes, { prisma, communicationsActor, computeCompanySubscriptionState });
 routes.post('/session/logout', route({logout:true}));
 export default routes;

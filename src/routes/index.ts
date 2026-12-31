@@ -33,6 +33,7 @@ import communicationsRoutes from './communications.routes';
 import directSmsRoutes from './directSms.routes';
 import { directSmsController } from '../controllers/directSms.controller';
 import { authMiddleware } from '../middlewares/auth.middleware';
+import { residentSmsCare } from './residentSmsCare';
 import { superAdminController } from '../controllers/superadmin.controller';
 
 const router = Router();
@@ -60,6 +61,7 @@ router.use('/owners', authMiddleware, ownerRoutes);
 router.use('/vendors', authMiddleware, vendorRoutes);
 router.use('/work-orders', authMiddleware, workOrderRoutes);
 router.use('/dashboard', authMiddleware, dashboardRoutes);
+router.post('/portal/tenant/sms-care', authMiddleware, residentSmsCare);
 router.use('/portal', authMiddleware, portalRoutes);
 router.use('/superadmin', authMiddleware, superAdminRoutes);
 router.use('/invoices', authMiddleware, invoiceRoutes);

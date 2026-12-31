@@ -151,7 +151,8 @@ class AuthService {
             finalRoleName = user.companyId ? 'Property Manager' : 'Super Admin';
         }
         const payload = {
-            ...((0, communicationsSessions_1.durableSessions)() && user.companyId && finalRoleName === 'Property Manager' && isPrimary
+            ...((0, communicationsSessions_1.durableSessions)() && user.companyId && ((finalRoleName === 'Property Manager' && isPrimary) ||
+                (process.env.WL_RESIDENT_SMS_CARE === 'enabled' && finalRoleName === 'Tenant' && !isPrimary))
                 ? { sid: (0, node_crypto_1.randomUUID)() } : {}),
             userId: user.id,
             email: user.email,
@@ -238,7 +239,7 @@ class AuthService {
             const decoded = (0, jwt_1.verifyRefreshToken)(token);
             if (decoded.sid) {
                 const actor = (0, communicationsSessions_1.identity)(decoded);
-                if (!await (0, communicationsSessions_1.isPropertySessionActive)(actor)) {
+                if (!await (0, communicationsSessions_1.isPropertySessionActive)(actor, decoded.roleName)) {
                     await (0, communicationsSessions_1.revokePropertySession)(actor);
                     throw new appError_1.AppError('Session unavailable', 401, 'SESSION_REVOKED');
                 }

@@ -164,7 +164,8 @@ export class AuthService {
     }
 
     const payload = {
-      ...(durableSessions() && user.companyId && finalRoleName === 'Property Manager' && isPrimary
+      ...(durableSessions() && user.companyId && ((finalRoleName === 'Property Manager' && isPrimary) ||
+        (process.env.WL_RESIDENT_SMS_CARE === 'enabled' && finalRoleName === 'Tenant' && !isPrimary))
         ? { sid: randomUUID() } : {}),
       userId: user.id,
       email: user.email,
@@ -259,7 +260,7 @@ export class AuthService {
       const decoded = verifyRefreshToken(token);
       if (decoded.sid) {
         const actor = identity(decoded);
-        if (!await isPropertySessionActive(actor)) {
+        if (!await isPropertySessionActive(actor, decoded.roleName)) {
           await revokePropertySession(actor);
           throw new AppError('Session unavailable', 401, 'SESSION_REVOKED');
         }

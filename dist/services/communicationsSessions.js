@@ -36,8 +36,9 @@ async function recordPropertySession(refresh) {
     if (n !== 1)
         throw denied();
 }
-async function isPropertySessionActive(a) {
-    if (!(0, exports.durableSessions)() || !env_1.communicationsKeysReady || !valid(a))
+async function isPropertySessionActive(a, roleName = 'Property Manager') {
+    if (!(0, exports.durableSessions)() || !env_1.communicationsKeysReady || !valid(a) ||
+        !['Property Manager', 'Tenant'].includes(roleName))
         return false;
     const rows = await database_1.default.$queryRaw `
     SELECT s.sessionId,s.userId,s.companyId,s.roleId FROM wl_property_sessions s
@@ -46,7 +47,7 @@ async function isPropertySessionActive(a) {
     JOIN roles r ON r.id=s.roleId
     WHERE s.sessionId=${a.sessionId} AND s.userId=${a.userId} AND s.companyId=${a.companyId}
     AND s.roleId=${a.roleId} AND s.state='ACTIVE' AND s.expires>${Date.now()}
-    AND u.status='Active' AND c.status='Active' AND r.name='Property Manager' LIMIT 1`;
+    AND u.status='Active' AND c.status='Active' AND r.name=${roleName} LIMIT 1`;
     return rows.length === 1 && rows[0].sessionId === a.sessionId && rows[0].userId === a.userId &&
         rows[0].companyId === a.companyId && rows[0].roleId === a.roleId;
 }
@@ -76,7 +77,10 @@ async function reconcilePropertySessions(revoke) {
     LEFT JOIN companies c ON c.id=s.companyId LEFT JOIN roles r ON r.id=s.roleId
     SET s.state='REVOKING' WHERE s.state='ACTIVE' AND
       (s.expires<=${Date.now()} OR u.id IS NULL OR u.status<>'Active' OR c.id IS NULL OR
-       c.status<>'Active' OR r.id IS NULL OR r.name<>'Property Manager')`;
+       c.status<>'Active' OR r.id IS NULL OR r.name NOT IN ('Property Manager','Tenant'))`;
+    // A resident login has no SIP account or manager device to retire.
+    await database_1.default.$executeRaw `UPDATE wl_property_sessions s JOIN roles r ON r.id=s.roleId
+    SET s.state='REVOKED' WHERE s.state='REVOKING' AND r.name='Tenant'`;
     const pending = await database_1.default.$queryRaw `SELECT sessionId,userId,companyId,roleId
     FROM wl_property_sessions WHERE state='REVOKING' ORDER BY updatedAt,sessionId LIMIT 50`;
     let held = 0;

@@ -44,7 +44,7 @@ export async function authMiddleware(req: AuthenticatedRequest, res: Response, n
 
   try {
     // A revoked durable login must not continue on non-communications endpoints.
-    if (payload.sid !== undefined && !await isPropertySessionActive(identity(payload))) {
+    if (payload.sid !== undefined && !await isPropertySessionActive(identity(payload), payload.roleName)) {
       return next(new AppError('Session unavailable', 403, 'SESSION_REVOKED'));
     }
     const userRole = payload.roleName;
@@ -83,7 +83,7 @@ export async function authMiddleware(req: AuthenticatedRequest, res: Response, n
     let staffId: string | undefined;
 
     if (userRole === 'Tenant') {
-      const tenant = await prisma.tenant.findFirst({ where: { email: payload.email } });
+      const tenant = await prisma.tenant.findFirst({ where: { email: payload.email, companyId: payload.companyId }, select: { id: true } });
       tenantId = tenant?.id;
     } else if (userRole === 'Owner') {
       const owner = await prisma.owner.findFirst({ where: { email: payload.email } });
