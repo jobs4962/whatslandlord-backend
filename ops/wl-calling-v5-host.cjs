@@ -87,6 +87,22 @@ function createCallingV5Host({ prisma, isPropertySessionActive, computeCompanySu
     return modPromise;
   };
 
+  // Detached handlers and full session logout share the same retry path.
+  async function revokeSession(ref) {
+    if (!ref?.sessionId) return false;
+    const existing = sessions.get(ref.sessionId);
+    if (!existing?.adapter) return true; // Durable restart recovery is a separate requirement.
+    existing.revoking = true;
+    try {
+      await existing.adapter.logout();
+    } catch {
+      return false;
+    }
+    if (sessions.get(ref.sessionId) !== existing) return false;
+    sessions.delete(ref.sessionId);
+    return true;
+  }
+
   const recordHistory = (companyId, entry) => {
     const list = historyRows.get(companyId) || [];
     list.unshift({ ...entry, recordedAt: new Date().toISOString() });
@@ -177,29 +193,19 @@ function createCallingV5Host({ prisma, isPropertySessionActive, computeCompanySu
       return true;
     },
 
-    async revokeSession(ref) {
-      const existing = sessions.get(ref?.sessionId);
-      if (existing?.adapter) {
-        try {
-          await existing.adapter.logout();
-        } catch {
-          // Best-effort revocation; caller checks session state
-        }
-        sessions.delete(ref.sessionId);
-      }
-      return true;
-    },
+    revokeSession,
 
     async line({ user, body }, res) {
       const signer = loadSigner();
       if (!signer) return res.status(503).json({ code: 'SIGNING_KEY_MISSING' });
       const deviceKey = String(body?.deviceKey || '').trim();
       const publicKey = String(body?.publicKey || '').trim();
-      if (!SHA256_DEVICE_RE.test(deviceKey) || !publicKey) {
+      if (!SHA256_DEVICE_RE.test(deviceKey) || !/^[A-Za-z0-9_-]{392}$/.test(publicKey) ||
+          deviceKey !== 'sha256:' + createHash('sha256').update(Buffer.from(publicKey, 'base64url')).digest('hex')) {
         return res.status(400).json({ code: 'INVALID_DEVICE_KEY' });
       }
       const existing = sessions.get(user.sessionId);
-      if (!existing || existing.deviceKey !== deviceKey) {
+      if (existing?.revoking || !existing || existing.deviceKey !== deviceKey) {
         return res.status(409).json({ code: 'ENROLLMENT_REQUIRED' });
       }
       try {
@@ -214,6 +220,7 @@ function createCallingV5Host({ prisma, isPropertySessionActive, computeCompanySu
     async setup({ user, body }, res) {
       const signer = loadSigner();
       if (!signer) return res.status(503).json({ code: 'SIGNING_KEY_MISSING' });
+      if (sessions.get(user.sessionId)?.revoking) return res.status(409).json({ code: 'REVOKING' });
       const action = String(body?.action || '').toUpperCase();
       try {
         if (action === 'BEGIN') {
@@ -245,7 +252,7 @@ function createCallingV5Host({ prisma, isPropertySessionActive, computeCompanySu
     },
 
     async logout({ user }, res) {
-      await this.revokeSession(user);
+      if (!await revokeSession(user)) return res.status(503).json({ code: 'REVOKING' });
       return res.status(200).json({ state: 'REVOKED' });
     },
 
@@ -253,7 +260,7 @@ function createCallingV5Host({ prisma, isPropertySessionActive, computeCompanySu
       const signer = loadSigner();
       if (!signer) return res.status(503).json({ code: 'SIGNING_KEY_MISSING' });
       const existing = sessions.get(user.sessionId);
-      if (!existing) return res.status(409).json({ code: 'ENROLLMENT_REQUIRED' });
+      if (!existing || existing.revoking) return res.status(409).json({ code: 'ENROLLMENT_REQUIRED' });
       try {
         const calls = await makeCallsClient(signer, {
           deviceKey: existing.deviceKey,
@@ -270,7 +277,7 @@ function createCallingV5Host({ prisma, isPropertySessionActive, computeCompanySu
       const signer = loadSigner();
       if (!signer) return res.status(503).json({ code: 'SIGNING_KEY_MISSING' });
       const existing = sessions.get(user.sessionId);
-      if (!existing) return res.status(409).json({ code: 'ENROLLMENT_REQUIRED' });
+      if (!existing || existing.revoking) return res.status(409).json({ code: 'ENROLLMENT_REQUIRED' });
       try {
         const calls = await makeCallsClient(signer, {
           deviceKey: existing.deviceKey,

@@ -447,7 +447,8 @@ export class AuthController {
           companyId,
           phoneNumber: result.tenant.phone || phone || null,
           optedIn,
-          consentSource: req.body?.consentSource || 'tenant_signup',
+          consentSource: 'tenant_signup',
+          origin: 'tenant_signup',
         }).catch((err) => {
           console.error('[Tenant Signup SMS Consent Record] Error:', err);
         });

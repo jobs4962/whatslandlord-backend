@@ -388,12 +388,23 @@ class PortalController {
             next(error);
         }
     }
+    // Never load a different company's SMS history via an email-only lookup.
+    async getNoticeResident(req) {
+        const u = req.user;
+        if (u?.roleName !== 'Tenant' || !u.companyId || !u.email)
+            return null;
+        const matches = await database_1.default.tenant.findMany({
+            where: { companyId: u.companyId, email: u.email },
+            select: { id: true, companyId: true, phone: true },
+            take: 2,
+        });
+        return matches.length === 1 && matches[0].companyId === u.companyId ? matches[0] : null;
+    }
     async getTenantSmsConsent(req, res, next) {
         try {
-            const tenant = await this.getTenantForUser(req);
-            if (!tenant) {
-                return (0, apiResponse_1.sendSuccess)({ res, data: { smsOptIn: false, history: [] } });
-            }
+            const tenant = await this.getNoticeResident(req);
+            if (!tenant)
+                return res.status(403).json({ error: 'DENIED' });
             const status = await (0, smsConsentHelper_1.getSmsConsentStatus)(tenant.id);
             return (0, apiResponse_1.sendSuccess)({ res, data: status });
         }
@@ -403,25 +414,29 @@ class PortalController {
     }
     async updateTenantSmsConsent(req, res, next) {
         try {
-            const tenant = await this.getTenantForUser(req);
-            if (!tenant) {
-                throw new Error('Tenant profile not found.');
-            }
+            const tenant = await this.getNoticeResident(req);
+            if (!tenant)
+                return res.status(403).json({ error: 'DENIED' });
             const rawOptIn = req.body?.smsOptIn;
+            if (![true, false, 'true', 'false', 1, 0, '1', '0'].includes(rawOptIn)) {
+                return res.status(400).json({ error: 'INVALID_SMS_PREFERENCE' });
+            }
             const optedIn = rawOptIn === true || rawOptIn === 'true' || rawOptIn === 1 || rawOptIn === '1';
-            const consentSource = String(req.body?.consentSource || 'tenant_profile');
+            const consentSource = 'app_tenant_profile';
             await (0, smsConsentHelper_1.recordSmsConsent)({
                 tenantId: tenant.id,
                 companyId: tenant.companyId,
                 phoneNumber: tenant.phone || null,
                 optedIn,
                 consentSource,
+                origin: consentSource,
+                residentActor: req.user,
             });
             const status = await (0, smsConsentHelper_1.getSmsConsentStatus)(tenant.id);
             return (0, apiResponse_1.sendSuccess)({
                 res,
                 data: status,
-                message: optedIn ? 'SMS notifications enabled.' : 'SMS notifications disabled.',
+                message: optedIn ? 'SMS notification preference saved.' : 'SMS notifications disabled.',
             });
         }
         catch (error) {

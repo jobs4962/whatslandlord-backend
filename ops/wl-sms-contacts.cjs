@@ -51,7 +51,7 @@ async function contact(tx,{companyId,tenantId,residentId,phone,leaseId},expires,
    {verification:{leaseId,verifiedPhoneId:row.verifiedPhoneId,validUntil:Math.min(expires,Number(row.validUntil))}}:{})};
 }
 
-async function resolveResident(prisma,isPropertySessionActive,user,binding,action){
+async function resolveResident(prisma,isPropertySessionActive,user,binding,action,supportGrant=false){
  if(user?.roleName!=='Tenant'||user.isPrimary!==false||![user.userId,user.roleId,user.sid,user.companyId].every(uuid)||
     typeof user.email!=='string'||!Number.isSafeInteger(user.exp)||user.exp*1000<=Date.now())return null;
  const a={...user,sessionId:user.sid};
@@ -83,16 +83,24 @@ async function resolveResident(prisma,isPropertySessionActive,user,binding,actio
   if(owners.length!==1||owners[0].id!==t.tenantId)return null;
   const lease=await currentLease(tx,a,t.tenantId,t.residentId);
   const scope={...subject,phone:number};
-  const proof=await contact(tx,{...scope,leaseId:lease?.leaseId??null},lease?.expires,true,await binding(subject));
-  if(!proof)return null;
+  const business=await binding(subject);
+  if(lease&&lease.expires<=Date.now())return null;
+  // An authenticated opt-in can outlive its access token. contact() also
+  // limits this to the independent phone proof for this exact binding.
+  const until=lease&&supportGrant===true
+    ?Math.min(lease.leaseEndMs,Date.now()+90*86400000):lease?.expires;
+  const proof=await contact(tx,{...scope,leaseId:lease?.leaseId??null},until,true,business);
+  if(!proof||(lease&&lease.expires<=Date.now()))return null;
   return {...auth,...scope,...proof,leaseId:lease?.leaseId??null};
  },transaction);
- return a.exp*1000>Date.now()&&await isPropertySessionActive(a,'Tenant')?resolved:null;
+ if(a.exp*1000<=Date.now()||!await isPropertySessionActive(a,'Tenant'))return null;
+ return a.exp*1000>Date.now()?resolved:null;
 }
 
 function residentRelay({prisma,isPropertySessionActive,send}){
  const privateKey=signingKey(),binding=bindingCare({privateKey,send});
- return residentCare({resolve:(user,action)=>resolveResident(prisma,isPropertySessionActive,user,binding,action),privateKey,send});
+ return residentCare({resolve:(user,action)=>resolveResident(prisma,isPropertySessionActive,user,binding,action,
+   action==='READ'||action==='ENABLE'),privateKey,send});
 }
 function managerEvidence({send}={}){
  const privateKey=signingKey(),binding=bindingCare({privateKey,send}),lookup=lookupCare({privateKey,send});
@@ -154,4 +162,4 @@ function ownershipRegistry({prisma,isPropertySessionActive,readVerifiedEvent,sen
  }
  return Object.freeze({context,claim,revoke});
 }
-module.exports={ownershipRegistry,residentRelay,managerEvidence};
+module.exports={ownershipRegistry,residentRelay,managerEvidence,resolveResident};

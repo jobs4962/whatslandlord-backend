@@ -49,6 +49,8 @@ export async function recordSmsConsent(params: {
   optedIn: boolean;
   consentSource: string;
   disclosureVersion?: string;
+  residentActor?: unknown;
+  origin?: 'tenant_signup' | 'app_tenant_profile';
 }): Promise<void> {
   await ensureSmsConsentTables();
   const {
@@ -59,6 +61,19 @@ export async function recordSmsConsent(params: {
     consentSource,
     disclosureVersion = SMS_DISCLOSURE_VERSION,
   } = params;
+
+  if (process.env.WL_NOTICE_CONFIRMATIONS_ENABLED === 'true') {
+    const { record } = require('../../ops/wl-notice-confirmation.cjs');
+    const { smsService } = require('../services/sms.service.js');
+    let verify;
+    if (params.origin === 'app_tenant_profile' && params.residentActor) {
+      const { makeVerifier } = require('../../ops/wl-notice-verifier.cjs');
+      const { isPropertySessionActive } = require('../services/communicationsSessions.js');
+      verify = makeVerifier({ prisma, isPropertySessionActive, user: params.residentActor });
+    }
+    return record(prisma, { tenantId, companyId, phoneNumber, optedIn, consentSource,
+      disclosureVersion, origin: params.origin }, smsService.sendSms.bind(smsService), verify);
+  }
 
   const id = `sms-${crypto.randomUUID()}`;
   const action = optedIn ? 'OPT_IN' : 'OPT_OUT';

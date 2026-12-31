@@ -69,7 +69,7 @@ async function currentLease(tx, actor, tenantId, residentId) {
       ![l.leaseId,l.unitId,l.propertyId].every(uuid) || !(l.endDate instanceof Date) ||
       !Number.isSafeInteger(+l.endDate) || !Number.isSafeInteger(Number(l.expires))) return null;
   const expires = Math.min(actor.exp*1000, Number(l.expires), +l.endDate);
-  if (expires <= Date.now()) return null;
+  if (!Number.isSafeInteger(expires) || expires <= Date.now()) return null;
   const deleted = await tx.$queryRaw`
     SELECT rb.entityId AS removed, oldunit.unitNumber AS oldNumber FROM restore_bin rb
     LEFT JOIN units oldunit ON oldunit.id=rb.entityId AND oldunit.propertyId=${l.propertyId}
@@ -78,7 +78,9 @@ async function currentLease(tx, actor, tenantId, residentId) {
   const unit = v => String(v ?? '').trim().replace(/^unit\s+/i,'').trim().toLowerCase();
   if (!unit(l.unitNumber) || deleted.some(row => [l.leaseId,l.unitId,l.propertyId].includes(row.removed) ||
     unit(row.oldNumber) === unit(l.unitNumber))) return null;
-  return {leaseId:l.leaseId,expires};
+  // expires bounds this request. Only the resident support consent may use
+  // leaseEndMs to bound the lifetime of a verified phone independently.
+  return {leaseId:l.leaseId,expires,leaseEndMs:+l.endDate};
 }
 
 async function directProof(tx,actor,tenantId,residentId,number,resolveDirectEvidence) {
