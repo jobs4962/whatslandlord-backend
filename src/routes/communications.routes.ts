@@ -32,6 +32,22 @@ export type CommunicationsHost = Partial<Record<Phone, ManagerHandler>> & {
   chatIsolationReady?: () => Promise<boolean>;
 };
 
+let callingV5Host: CommunicationsHost | undefined;
+function getDefaultCallingHost(): CommunicationsHost | undefined {
+  if (process.env.WL_PROPERTY_SESSIONS !== 'durable' || !process.env.WL_PROPERTY_SIGNING_KEY_B64) {
+    return undefined;
+  }
+  if (!callingV5Host) {
+    const { createCallingV5Host } = require('../../ops/wl-calling-v5-host.cjs');
+    callingV5Host = createCallingV5Host({
+      prisma,
+      isPropertySessionActive,
+      computeCompanySubscriptionState,
+    });
+  }
+  return callingV5Host;
+}
+
 // Scope this relay to the six QA34 tenant endpoints. Leave all other host bindings intact.
 type SmsHost = Omit<CommunicationsHost, 'revokeSession'>;
 let assignedSms: SmsHost | undefined;
@@ -65,7 +81,7 @@ function route(operation: {phone: Phone} | {logout: true}) {
         if (!await revokePropertySession(ref) || !await completePropertyRevocation(ref)) return hold(503);
         return res.status(200).json({state:'REVOKED'});
       }
-      const bound: CommunicationsHost | undefined = req.app.locals.communications;
+      const bound: CommunicationsHost | undefined = req.app.locals.communications || getDefaultCallingHost();
       const relay = 'phone' in operation && Object.hasOwn(tenantSms, operation.phone) &&
         process.env.WL_ASSIGNED_SMS === 'enabled';
       const host = relay ? tenantHost() : bound;

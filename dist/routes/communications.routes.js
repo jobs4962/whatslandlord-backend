@@ -23,6 +23,21 @@ const tenantSms = {
     smsTenantMessages: 'messages', smsTenantSend: 'send',
     smsTenantOperation: 'operation', smsTenantRead: 'read',
 };
+let callingV5Host;
+function getDefaultCallingHost() {
+    if (process.env.WL_PROPERTY_SESSIONS !== 'durable' || !process.env.WL_PROPERTY_SIGNING_KEY_B64) {
+        return undefined;
+    }
+    if (!callingV5Host) {
+        const { createCallingV5Host } = require('../../ops/wl-calling-v5-host.cjs');
+        callingV5Host = createCallingV5Host({
+            prisma: database_1.default,
+            isPropertySessionActive: communicationsSessions_1.isPropertySessionActive,
+            computeCompanySubscriptionState: auth_service_1.computeCompanySubscriptionState,
+        });
+    }
+    return callingV5Host;
+}
 let assignedSms;
 function tenantHost() {
     if (process.env.WL_DIRECT_TENANT_MESSAGING !== 'enabled' ||
@@ -59,7 +74,7 @@ function route(operation) {
                     return hold(503);
                 return res.status(200).json({ state: 'REVOKED' });
             }
-            const bound = req.app.locals.communications;
+            const bound = req.app.locals.communications || getDefaultCallingHost();
             const relay = 'phone' in operation && Object.hasOwn(tenantSms, operation.phone) &&
                 process.env.WL_ASSIGNED_SMS === 'enabled';
             const host = relay ? tenantHost() : bound;
