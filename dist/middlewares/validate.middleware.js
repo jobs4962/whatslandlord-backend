@@ -15,7 +15,7 @@ function validateRequest(schema) {
         }
         catch (error) {
             if (error instanceof zod_1.ZodError) {
-                const issues = error.errors.map((err) => ({
+                const issues = error.issues.map((err) => ({
                     field: err.path.join('.'),
                     message: err.message,
                 }));

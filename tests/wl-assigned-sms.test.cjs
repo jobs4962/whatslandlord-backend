@@ -112,6 +112,7 @@ before(async()=>{
 beforeEach(()=>{
   process.env.WL_DIRECT_TENANT_MESSAGING='enabled';process.env.WL_PROPERTY_SESSIONS='durable';
   process.env.WL_ASSIGNED_SMS='enabled';
+  process.env.WL_TWO_WAY_SMS_RELEASE='approved';
   process.env.WL_PROPERTY_SIGNING_KEY_B64=Buffer.from(privateKey.export({type:'pkcs8',format:'pem'})).toString('base64');
   token={...ctx,exp:Math.floor(Date.now()/1000)+900};
   manager={id:ctx.userId,companyId:ctx.companyId,email:ctx.email,status:'Active',roleId:ctx.roleId,
@@ -167,7 +168,7 @@ test('all six exact contracts, assigned account-only line, lease-free notice and
     threads:{items:[{id:thread,channel:'SMS',lastMessageAt:stamp,unread:1}]},
     messages:{items:[{id:mid,conversationId:thread,direction:'INBOUND',body:'Example',createdAt:stamp,status:'RECEIVED'}],nextCursor:null},
     read:{id:mid,read:true}, operation:{id:mid,conversationId:thread,clientRequestId:reqId,channel:'SMS',
-      direction:'OUTBOUND',status:'DELIVERED',needsReconciliation:false},send:{code:'NOTICES_ONLY'}};
+      direction:'OUTBOUND',status:'DELIVERED',needsReconciliation:false},send:{code:'DIRECT_CONSENT_REQUIRED'}};
   for(const action of Object.keys(expected)){
     const status=action==='send'?409:200;
     transport=()=>coded(status,expected[action]);
@@ -176,7 +177,7 @@ test('all six exact contracts, assigned account-only line, lease-free notice and
     assert.equal(response['Cache-Control'],'no-store');
     assert.deepEqual(response.data,expected[action]);
   }
-  assert.equal(calls,6);
+  assert.equal(calls,5);
 });
 test('authorization, durable session, company and actor checks precede handset input',async()=>{
   assert.equal((await invoke('send',{bearer:'Bearer wrong'})).code,401);
@@ -209,10 +210,11 @@ test('notice preference is recomputed independently of conversational authorizat
   collector.consent=false;
   for(const fields of [{action:'OPT_OUT'},{phoneNumber:'+12025550101'},{companyId:randomUUID()},{consentSource:'legacy'}]){
     const prior=logs[0];logs=[{...prior,...fields}];
-    assert.deepEqual((await invoke('send')).data,{code:'NOTICES_ONLY'});logs=[prior];
+    assert.deepEqual((await invoke('send')).data,{code:'DIRECT_CONSENT_REQUIRED'});
+    await invoke('eligibility');logs=[prior];
   }
-  logs.push(logs[0]);assert.equal((await invoke('send')).code,409);logs.pop();
-  tenant[0].smsOptIn=0;assert.equal((await invoke('send')).code,409);
+  logs.push(logs[0]);assert.equal((await invoke('send')).code,409);await invoke('eligibility');logs.pop();
+  tenant[0].smsOptIn=0;assert.equal((await invoke('send')).code,409);await invoke('eligibility');
   assert.equal(calls,6);
   transport=()=>coded(200,{allowed:false,reason:'SMS_OPT_IN_REQUIRED'});
   assert.equal((await invoke('eligibility')).code,200);
@@ -226,8 +228,9 @@ test('unavailable, mismatched, redirected or overbroad upstream data never leaks
   }
 });
 test('no automatic send retry on ambiguous timeout, same operation ID resolves pending',async()=>{
+  const f=directFixture();f.expectDirect();
   transport=()=>{throw Error('test timeout');};
-  assert.equal((await invoke('send')).code,503);assert.equal(calls,1);
+  assert.equal((await f.run()).code,503);delete collector.direct;assert.equal(calls,1);
   transport=()=>coded(202,{status:'PENDING',channel:'SMS',needsReconciliation:true,clientRequestId:reqId});
   assert.equal((await invoke('operation')).code,202);assert.equal(calls,2);
 });
@@ -248,10 +251,11 @@ test('honors existing restrictions and preserves unrelated host methods',async()
 });
 
 test('policy gaps are explicit conflicts and never implicit authorizations',async()=>{
+  const f=directFixture();f.expectDirect();
   for (const code of ['REGISTRATION_REQUIRED','SENDER_AUTHORIZATION_REQUIRED','SMS_SUPPRESSED','NONCE_REPLAY',
       'DIRECT_CONSENT_REQUIRED','REQUEST_CONFLICT','OPERATION_PENDING']) {
     transport=()=>sendError(409,code);
-    const response=await invoke('send');
+    const response=await f.run();
     assert.equal(response.code,409);
     assert.deepEqual(response.data,{code});
   }
@@ -400,4 +404,28 @@ test('history and read receipts do not need a direct consent lookup',async()=>{
   transport=()=>coded(200,{id:mid,read:true});
   assert.equal((await f.run('read')).code,200);
   assert.equal(f.lookups,0);
+});
+
+test('carrier hold denies sending despite verified consent and never invokes the sender',async()=>{
+  delete process.env.WL_TWO_WAY_SMS_RELEASE;
+  const f=directFixture(); f.expectDirect();
+  assert.equal((await f.run('eligibility')).data.allowed,false);
+  assert.deepEqual((await f.run()).data,{code:'NOTICES_ONLY'});
+  assert.equal(f.lookups,0); assert.equal(calls,0);
+});
+test('missing resolver cannot grant permission even when a service allows sending',async()=>{
+  transport=()=>coded(200,{allowed:true,channel:'SMS'});
+  assert.equal((await invoke('eligibility')).code,503);
+  assert.deepEqual((await invoke('send')).data,{code:'DIRECT_CONSENT_REQUIRED'});
+  assert.equal(calls,1);
+});
+
+test('legacy host cannot take over a disabled assigned route',async()=>{
+  let leaked=0;
+  host={checkSession:async()=>true,chatIsolationReady:async()=>true,
+    smsTenantSend:async()=>{leaked++},smsConfirm:async()=>{leaked++}};
+  process.env.WL_ASSIGNED_SMS='disabled';
+  assert.equal((await invoke('send')).code,503);
+  assert.equal((await invoke('send',{route:'/manager/sms/confirm'})).code,410);
+  assert.equal(leaked,0);
 });

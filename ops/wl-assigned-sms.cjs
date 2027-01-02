@@ -225,16 +225,21 @@ function createAssignedSmsHost({prisma, isPropertySessionActive, assertChatAllow
         if (!await checkSession(a)) return denied();
         // Viewing a previously authorized notice/reply and reconciling an operation
         // do not require a current lease or a working care preference service.
-        const evidence = ['Send','Eligibility'].includes(action) ? resolveDirectEvidence : undefined;
+        const evidence = ['Send','Eligibility'].includes(action) && process.env.WL_TWO_WAY_SMS_RELEASE==='approved'
+          ? resolveDirectEvidence : undefined;
         const t = await resolve(prisma,assertChatAllowed,a,tenantId,evidence);
         if (!t || !await checkSession(a)) return denied();
+        if (['Send','Eligibility'].includes(action) && process.env.WL_TWO_WAY_SMS_RELEASE !== 'approved') {
+          return action === 'Send' ? error(409,'NOTICES_ONLY') :
+            res.status(200).json({allowed:false,reason:'NOTICES_ONLY'});
+        }
         const data = {companyId:a.companyId,appUserId:a.userId,tenantId,phone:t.phone,smsOptIn:t.smsOptIn,
           sessionHash:createHash('sha256').update(a.sessionId).digest('hex'),
           issuedAt:Date.now(), nonce:randomUUID(), input};
         if (t.direct) {
           if (t.direct.validUntil <= data.issuedAt) return denied();
           data.direct = {...t.direct,validUntil:Math.min(t.direct.validUntil,data.issuedAt+90000)};
-        } else if (resolveDirectEvidence && action === 'Send') return error(409,'DIRECT_CONSENT_REQUIRED');
+        } else if (action === 'Send') return error(409,'DIRECT_CONSENT_REQUIRED');
         const body = JSON.stringify(sorted(data));
         const signature = sign(null,Buffer.from('WL-SMS-1\nproperty-01\nPOST\n'+path+'\n'+body),key).toString('base64url');
         const response = await request(origin+path,{method:'POST',redirect:'error',signal:AbortSignal.timeout(8000),
@@ -249,7 +254,7 @@ function createAssignedSmsHost({prisma, isPropertySessionActive, assertChatAllow
         if (!!fresh.direct !== !!data.direct || data.direct && (data.direct.validUntil <= Date.now() ||
             fresh.direct.validUntil < data.direct.validUntil ||
             ['leaseId','assignmentId','verifiedPhoneId','consentReceiptId'].some(k => fresh.direct[k] !== data.direct[k]))) return denied();
-        if (resolveDirectEvidence && !data.direct && action === 'Eligibility' && result.allowed === true)
+        if (!data.direct && action === 'Eligibility' && result.allowed === true)
           return unavailable();
         return res.status(response.status).json(result);
       } catch {

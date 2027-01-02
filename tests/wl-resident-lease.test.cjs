@@ -8,6 +8,8 @@ const {residentRelay,managerEvidence}=require('../ops/wl-sms-contacts.cjs')
 const {createAssignedSmsHost}=require('../ops/wl-assigned-sms.cjs')
 const {path,signature,version}=require('../ops/resident-care.cjs')
 const {privateKey,publicKey}=generateKeyPairSync('ed25519')
+// Exercise the approved path only against this suite’s in-memory test doubles.
+process.env.WL_TWO_WAY_SMS_RELEASE="approved"
 process.env.WL_PROPERTY_SIGNING_KEY_B64=Buffer.from(privateKey.export({type:'pkcs8',format:'pem'})).toString('base64')
 globalThis.fetch=async()=>{throw Error('Network disabled')}
 const phone='+12025550102'

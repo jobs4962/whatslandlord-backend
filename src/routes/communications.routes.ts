@@ -82,8 +82,10 @@ function route(operation: {phone: Phone} | {logout: true}) {
         return res.status(200).json({state:'REVOKED'});
       }
       const bound: CommunicationsHost | undefined = req.app.locals.communications || getDefaultCallingHost();
-      const relay = 'phone' in operation && Object.hasOwn(tenantSms, operation.phone) &&
-        process.env.WL_ASSIGNED_SMS === 'enabled';
+      const relay = 'phone' in operation && Object.hasOwn(tenantSms, operation.phone);
+      // A disabled assigned inbox must never fall back to an older SMS host.
+      if (relay && process.env.WL_ASSIGNED_SMS !== 'enabled') return hold(503);
+      if ('phone' in operation && !relay && operation.phone.startsWith('sms')) return hold(410);
       const host = relay ? tenantHost() : bound;
       const actor = await communicationsActor(req.user);
       if ('logout' in operation) {

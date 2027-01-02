@@ -165,7 +165,8 @@ export class AuthService {
 
     const payload = {
       ...(durableSessions() && user.companyId && ((finalRoleName === 'Property Manager' && isPrimary) ||
-        (process.env.WL_RESIDENT_SMS_CARE === 'enabled' && finalRoleName === 'Tenant' && !isPrimary))
+        ((process.env.WL_RESIDENT_SMS_CARE === 'enabled' || process.env.WL_MESSAGE_PUSH === 'enabled' ||
+          process.env.WL_TENANT_CHAT_SESSIONS === 'enabled') && finalRoleName === 'Tenant' && !isPrimary))
         ? { sid: randomUUID() } : {}),
       userId: user.id,
       email: user.email,

@@ -15,9 +15,9 @@ const leaseStatusEnum = zod_1.z.enum([
 ]);
 exports.createLeaseSchema = zod_1.z.object({
     body: zod_1.z.object({
-        tenantId: zod_1.z.string({ required_error: 'Tenant ID is required' }).uuid('Invalid tenant ID format'),
-        propertyId: zod_1.z.string({ required_error: 'Property ID is required' }).uuid('Invalid property ID format'),
-        unitId: zod_1.z.string({ required_error: 'Unit ID is required' }).uuid('Invalid unit ID format'),
+        tenantId: zod_1.z.string({ error: issue => issue.input === undefined ? 'Tenant ID is required' : undefined }).uuid('Invalid tenant ID format'),
+        propertyId: zod_1.z.string({ error: issue => issue.input === undefined ? 'Property ID is required' : undefined }).uuid('Invalid property ID format'),
+        unitId: zod_1.z.string({ error: issue => issue.input === undefined ? 'Unit ID is required' : undefined }).uuid('Invalid unit ID format'),
         startDate: (0, validationHelpers_1.safeDateSchema)(),
         endDate: (0, validationHelpers_1.safeDateSchema)(),
         rentAmount: (0, validationHelpers_1.safeNumberSchema)(zod_1.z.number().min(0, 'Rent amount cannot be negative')),

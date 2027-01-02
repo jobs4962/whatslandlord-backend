@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export function safeNumberSchema(inner: z.ZodTypeAny = z.number({ invalid_type_error: 'Must be a valid number' })) {
+export function safeNumberSchema(inner: z.ZodTypeAny = z.number({ error: issue => issue.input === undefined ? undefined : 'Must be a valid number' })) {
   return z.preprocess((val) => {
     if (val === '' || val === undefined || val === null) return undefined;
     const num = Number(val);
@@ -8,7 +8,7 @@ export function safeNumberSchema(inner: z.ZodTypeAny = z.number({ invalid_type_e
   }, inner);
 }
 
-export function safeDateSchema(inner: z.ZodTypeAny = z.date({ invalid_type_error: 'Must be a valid date' })) {
+export function safeDateSchema(inner: z.ZodTypeAny = z.date({ error: issue => issue.input === undefined ? undefined : 'Must be a valid date' })) {
   return z.preprocess((val) => {
     if (val === '' || val === undefined || val === null) return undefined;
     if (val instanceof Date) return val;

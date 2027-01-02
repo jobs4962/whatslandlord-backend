@@ -1,0 +1,68 @@
+import prisma from '../config/database';
+import { communicationsKeysReady } from '../config/env';
+import { computeCompanySubscriptionState } from './auth.service';
+import { identity, isPropertySessionActive } from './communicationsSessions';
+import type { TokenPayload } from '../utils/jwt';
+import type { AuthenticatedRequest } from '../middlewares/auth.middleware';
+import type { Response } from 'express';
+
+import { AppError } from '../utils/appError';
+const { propertyConfig, tenantChatGuard } = require('../../ops/wl-push/property-host.cjs');
+const chatGuard = tenantChatGuard(prisma, computeCompanySubscriptionState);
+export async function assertTenantSession(tx: any, actor: TokenPayload, tenantId?: string | null) {
+  if (!communicationsKeysReady || !await chatGuard.allows(tx, actor, tenantId))
+    throw new AppError('Chat session unavailable.', 403, 'FORBIDDEN');
+}
+
+// Lock the actual conversation before writing. A change of company, type or target
+// after the earlier lookup must never redirect an in-flight message or read receipt.
+export async function assertChatMutation(tx: any, actor: TokenPayload, previous: {
+    id: string, companyId: string, participantType: string, tenantId: string | null,
+    ownerId: string | null, staffId: string | null }) {
+  const rows = await tx.$queryRaw`SELECT id,companyId,participantType,tenantId,ownerId,staffId,status
+    FROM conversations WHERE id=${previous.id} AND companyId=${actor.companyId} FOR UPDATE`;
+  const c = rows[0];
+  if (rows.length !== 1 || c.id !== previous.id || c.companyId !== previous.companyId ||
+      c.companyId !== actor.companyId || c.status !== 'ACTIVE' || c.participantType !== previous.participantType ||
+      c.tenantId !== previous.tenantId || c.ownerId !== previous.ownerId || c.staffId !== previous.staffId)
+    throw new AppError('Conversation unavailable.', 403, 'FORBIDDEN');
+  if (c.participantType === 'TENANT') {
+    if (!c.tenantId || c.ownerId || c.staffId) throw new AppError('Conversation unavailable.', 403, 'FORBIDDEN');
+    await assertTenantSession(tx, actor, c.tenantId);
+  }
+}
+
+export const pushEnabled = () => process.env.WL_MESSAGE_PUSH === 'enabled';
+let service: any;
+export function messagePush() {
+  if (!service) service = propertyConfig({
+    prisma, computeCompanySubscriptionState, keysReady: communicationsKeysReady,
+    verifyActor: (user: TokenPayload) => isPropertySessionActive(identity(user), user.roleName),
+  });
+  return service;
+}
+
+export async function deviceEndpoint(req: AuthenticatedRequest, res: Response) {
+  res.set('Cache-Control', 'no-store');
+  if (!pushEnabled()) return res.status(404).end();
+  try {
+    return await messagePush().handle(req, res);
+  } catch {
+    return res.status(503).json({ code: 'PUSH_UNAVAILABLE' });
+  }
+}
+
+// A committed message stays committed if a live socket drops. Mobile can fetch on resume.
+// Return true whenever this module owns the event, even on a failed authorization lookup.
+export async function publishTenantEvent(io: any, companyId: string | undefined, conversationId: string,
+    message?: { id: string, senderId: string, body: string, senderRole: string, recipientRole: string, createdAt: Date }) {
+  if (!companyId || !conversationId) return true;
+  if (message && message.senderRole !== 'TENANT' && message.recipientRole !== 'TENANT') return false;
+  try {
+    return await chatGuard.publish(io, companyId, conversationId, message);
+  } catch {
+    // No contents, tokens, user identifiers or provider response in the log.
+    console.warn('Property chat refresh unavailable');
+    return true;
+  }
+}

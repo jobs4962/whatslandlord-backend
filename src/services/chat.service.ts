@@ -1,3 +1,4 @@
+import { assertChatMutation, assertTenantSession, messagePush, pushEnabled } from './messagePush';
 import prisma from '../config/database.js';
 import { TokenPayload } from '../utils/jwt.js';
 import { AppError } from '../utils/appError.js';
@@ -16,7 +17,7 @@ export class ChatService {
 
     if (roleStr === 'tenant') {
       const tenant = await prisma.tenant.findFirst({
-        where: { email: payload.email, companyId: payload.companyId },
+        where: { email: payload.email, companyId: payload.companyId, status: 'Active' },
       });
       if (!tenant) throw new AppError('Tenant profile not found for this account.', 404, 'NOT_FOUND');
       return { role: 'TENANT', entityId: tenant.id, displayName: `${tenant.firstName} ${tenant.lastName}`.trim() };
@@ -75,6 +76,15 @@ export class ChatService {
       },
     });
 
+    if (participantType === 'TENANT') {
+      const current = await prisma.tenant.findFirst({
+        where: { companyId, id: participantId, status: 'Active' }, select: { id: true },
+      });
+      if (current?.id !== participantId || (conv && (conv.status !== 'ACTIVE' ||
+          conv.tenantId !== participantId || conv.ownerId || conv.staffId))) {
+        throw new AppError('Conversation unavailable.', 403, 'FORBIDDEN');
+      }
+    }
     if (!conv) {
       conv = await prisma.conversation.create({
         data: {
@@ -99,6 +109,8 @@ export class ChatService {
    * Get all active conversations for the user's role and company
    */
   async getConversations(payload: TokenPayload) {
+    if (payload.roleName === 'Tenant' || payload.roleName === 'Property Manager')
+      await assertTenantSession(prisma, payload);
     const userEntity = await this.resolveUserEntity(payload);
 
     if (!payload.companyId && userEntity.role === 'OWNER') {
@@ -111,6 +123,11 @@ export class ChatService {
     if (!payload.companyId) throw new AppError('Company ID missing from user token.', 400);
 
     if (userEntity.role === 'TENANT') {
+      const existing = await prisma.conversation.findFirst({
+        where: { companyId: payload.companyId, participantType: 'TENANT', tenantId: userEntity.entityId },
+        select: { status: true, ownerId: true, staffId: true },
+      });
+      if (existing && (existing.status !== 'ACTIVE' || existing.ownerId || existing.staffId)) return [];
       const conv = await this.getOrCreateConversation(payload.companyId, 'TENANT', userEntity.entityId);
       return [await this.formatConversation(conv, payload.userId, userEntity.role)];
     }
@@ -127,7 +144,13 @@ export class ChatService {
 
     // Manager: List all conversations across the company
     const convs = await prisma.conversation.findMany({
-      where: { companyId: payload.companyId },
+      where: { companyId: payload.companyId, OR: [
+        { participantType: { not: 'TENANT' } },
+        ...(payload.roleName === 'Property Manager' ? [{
+          participantType: 'TENANT', status: 'ACTIVE', ownerId: null, staffId: null,
+          tenant: { is: { companyId: payload.companyId, status: 'Active' as const } },
+        }] : []),
+      ] },
       include: {
         tenant: { select: { id: true, firstName: true, lastName: true, email: true, phone: true, unit: { select: { unitNumber: true } } } },
         owner: { select: { id: true, name: true, email: true, phone: true } },
@@ -144,13 +167,14 @@ export class ChatService {
    */
   private async formatConversation(conv: any, currentUserId: string, currentRole: string) {
     const lastMsg = await prisma.chatMessage.findFirst({
-      where: { conversationId: conv.id },
+      where: { conversationId: conv.id, companyId: conv.companyId },
       orderBy: { createdAt: 'desc' },
     });
 
     const unreadCount = await prisma.chatMessage.count({
       where: {
         conversationId: conv.id,
+        companyId: conv.companyId,
         status: { in: ['SENT', 'DELIVERED'] },
         recipientRole: currentRole,
       },
@@ -199,6 +223,11 @@ export class ChatService {
       throw new AppError('Conversation not found or unauthorized.', 404, 'NOT_FOUND');
     }
 
+    if (conv.participantType === 'TENANT') {
+      if (!conv.tenantId || conv.ownerId || conv.staffId || conv.status !== 'ACTIVE')
+        throw new AppError('Conversation unavailable.', 403, 'FORBIDDEN');
+      await assertTenantSession(prisma, payload, conv.tenantId);
+    }
     // Verify participant authorization
     const userEntity = await this.resolveUserEntity(payload);
     if (userEntity.role === 'TENANT' && conv.tenantId !== userEntity.entityId) {
@@ -212,7 +241,7 @@ export class ChatService {
     }
 
     const messages = await prisma.chatMessage.findMany({
-      where: { conversationId },
+      where: { conversationId, companyId: conv.companyId },
       orderBy: { createdAt: 'asc' },
     });
 
@@ -235,7 +264,7 @@ export class ChatService {
    * Send a new text message
    */
   async sendMessage(conversationId: string, body: string, payload: TokenPayload) {
-    if (!body || !body.trim()) {
+    if (typeof body !== 'string' || !body.trim()) {
       throw new AppError('Message body cannot be empty.', 400);
     }
 
@@ -247,15 +276,16 @@ export class ChatService {
       throw new AppError('Conversation not found.', 404);
     }
 
-    if (!payload.companyId && conv.companyId) {
-      payload.companyId = conv.companyId;
-    }
-
-    if (conv.companyId !== payload.companyId) {
+    if (!payload.companyId || conv.companyId !== payload.companyId) {
       throw new AppError('Conversation not found.', 404);
     }
 
     const userEntity = await this.resolveUserEntity(payload);
+
+    if (userEntity.role !== 'MANAGER' && (userEntity.role !== conv.participantType ||
+        (userEntity.role === 'TENANT' ? conv.tenantId : userEntity.role === 'OWNER' ? conv.ownerId : conv.staffId) !== userEntity.entityId)) {
+      throw new AppError('Conversation unavailable.', 403, 'FORBIDDEN');
+    }
 
     let recipientRole = 'MANAGER';
     let recipientId = 'OFFICE';
@@ -271,22 +301,26 @@ export class ChatService {
       { roleName: recipientRole, companyId: conv.companyId }
     );
 
-    const newMsg = await prisma.chatMessage.create({
-      data: {
-        companyId: payload.companyId,
-        conversationId: conv.id,
-        senderRole: userEntity.role,
-        senderId: payload.userId,
-        recipientRole,
-        recipientId,
-        body: body.trim(),
-        status: 'SENT',
-      },
-    });
-
-    await prisma.conversation.update({
-      where: { id: conv.id },
-      data: { lastMessageAt: new Date() },
+    const newMsg = await prisma.$transaction(async tx => {
+      await assertChatMutation(tx, payload, conv);
+      const row = await tx.chatMessage.create({
+        data: {
+          companyId: conv.companyId,
+          conversationId: conv.id,
+          senderRole: userEntity.role,
+          senderId: payload.userId,
+          recipientRole,
+          recipientId,
+          body: body.trim(),
+          status: 'SENT',
+        },
+      });
+      await tx.conversation.update({
+        where: { id: conv.id, companyId: conv.companyId },
+        data: { lastMessageAt: new Date() },
+      });
+      if (pushEnabled()) await messagePush().enqueueChat(tx, row, payload);
+      return row;
     });
 
     return {
@@ -309,16 +343,24 @@ export class ChatService {
   async markAsRead(conversationId: string, payload: TokenPayload) {
     const userEntity = await this.resolveUserEntity(payload);
 
-    await prisma.chatMessage.updateMany({
-      where: {
-        conversationId,
-        recipientRole: userEntity.role,
-        status: { in: ['SENT', 'DELIVERED'] },
-      },
-      data: {
-        status: 'READ',
-        readAt: new Date(),
-      },
+    const conv = await prisma.conversation.findUnique({ where: { id: conversationId } });
+    if (!payload.companyId || !conv || conv.companyId !== payload.companyId ||
+        (userEntity.role !== 'MANAGER' && (userEntity.role !== conv.participantType ||
+         (userEntity.role === 'TENANT' ? conv.tenantId : userEntity.role === 'OWNER' ? conv.ownerId : conv.staffId) !== userEntity.entityId))) {
+      throw new AppError('Conversation unavailable.', 403, 'FORBIDDEN');
+    }
+    await prisma.$transaction(async tx => {
+      await assertChatMutation(tx, payload, conv);
+      await tx.chatMessage.updateMany({
+        where: {
+          companyId: conv.companyId,
+          conversationId,
+          recipientRole: userEntity.role,
+          ...(userEntity.role === 'TENANT' ? { recipientId: userEntity.entityId } : {}),
+          status: { in: ['SENT', 'DELIVERED'] },
+        },
+        data: { status: 'READ', readAt: new Date() },
+      });
     });
 
     return { success: true };

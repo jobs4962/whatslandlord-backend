@@ -14,9 +14,9 @@ const unitStatusEnum = zod_1.z.enum([
 ]);
 exports.createUnitSchema = zod_1.z.object({
     body: zod_1.z.object({
-        propertyId: zod_1.z.string({ required_error: 'Property ID is required' }).uuid('Invalid Property ID format'),
+        propertyId: zod_1.z.string({ error: issue => issue.input === undefined ? 'Property ID is required' : undefined }).uuid('Invalid Property ID format'),
         buildingId: zod_1.z.string().uuid('Invalid Building ID format').optional(),
-        unitNumber: zod_1.z.string({ required_error: 'Unit number is required' }).min(1, 'Unit number is required').max(50),
+        unitNumber: zod_1.z.string({ error: issue => issue.input === undefined ? 'Unit number is required' : undefined }).min(1, 'Unit number is required').max(50),
         floor: (0, validationHelpers_1.safeNumberSchema)(zod_1.z.number().int('Floor must be an integer')).default(1),
         bedrooms: (0, validationHelpers_1.safeNumberSchema)(zod_1.z.number().int('Bedrooms must be an integer').min(0, 'Bedrooms cannot be negative')).default(1),
         bathrooms: (0, validationHelpers_1.safeNumberSchema)(zod_1.z.number().min(0, 'Bathrooms cannot be negative')).default(1),

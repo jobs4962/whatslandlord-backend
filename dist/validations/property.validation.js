@@ -23,7 +23,7 @@ const propertyStatusEnum = zod_1.z.enum([
 ]);
 exports.createPropertySchema = zod_1.z.object({
     body: zod_1.z.object({
-        name: zod_1.z.string({ required_error: 'Property Name is required' }).min(1, 'Property Name is required').max(255),
+        name: zod_1.z.string({ error: issue => issue.input === undefined ? 'Property Name is required' : undefined }).min(1, 'Property Name is required').max(255),
         type: propertyTypeEnum.default('Apartment'),
         status: propertyStatusEnum.default('Active'),
         ownershipPercentage: (0, validationHelpers_1.safeNumberSchema)(zod_1.z.number().min(0, 'Percentage cannot be negative').max(100, 'Percentage cannot exceed 100')).default(100),
@@ -40,7 +40,7 @@ exports.createPropertySchema = zod_1.z.object({
         purchasePrice: (0, validationHelpers_1.safeNumberSchema)(zod_1.z.number().min(0, 'Purchase price cannot be negative')).default(0),
         currentValue: (0, validationHelpers_1.safeNumberSchema)(zod_1.z.number().min(0, 'Current value cannot be negative')).default(0),
         monthlyExpenses: (0, validationHelpers_1.safeNumberSchema)(zod_1.z.number().min(0, 'Monthly expenses cannot be negative')).default(0),
-        ownerId: zod_1.z.string({ required_error: 'Owner ID is required' }).uuid('Invalid Owner ID format'),
+        ownerId: zod_1.z.string({ error: issue => issue.input === undefined ? 'Owner ID is required' : undefined }).uuid('Invalid Owner ID format'),
         totalFloors: (0, validationHelpers_1.safeNumberSchema)(zod_1.z.number().min(1)).optional(),
         totalBuildings: (0, validationHelpers_1.safeNumberSchema)(zod_1.z.number().min(1)).optional(),
         totalUnits: (0, validationHelpers_1.safeNumberSchema)(zod_1.z.number().min(1)).optional(),

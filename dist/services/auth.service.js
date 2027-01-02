@@ -152,7 +152,8 @@ class AuthService {
         }
         const payload = {
             ...((0, communicationsSessions_1.durableSessions)() && user.companyId && ((finalRoleName === 'Property Manager' && isPrimary) ||
-                (process.env.WL_RESIDENT_SMS_CARE === 'enabled' && finalRoleName === 'Tenant' && !isPrimary))
+                ((process.env.WL_RESIDENT_SMS_CARE === 'enabled' || process.env.WL_MESSAGE_PUSH === 'enabled' ||
+                    process.env.WL_TENANT_CHAT_SESSIONS === 'enabled') && finalRoleName === 'Tenant' && !isPrimary))
                 ? { sid: (0, node_crypto_1.randomUUID)() } : {}),
             userId: user.id,
             email: user.email,

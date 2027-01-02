@@ -13,7 +13,6 @@ export const prisma = prismaRaw.$extends({
     $allModels: {
       async $allOperations({ model, operation, args, query }) {
         const store = tenantContext.getStore();
-        console.log('DEBUG database.ts: store =', store, 'model =', model);
         if (!store || !store.companyId) {
           return query(args);
         }

@@ -4,6 +4,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.chatService = exports.ChatService = void 0;
+const messagePush_1 = require("./messagePush");
 const database_js_1 = __importDefault(require("../config/database.js"));
 const appError_js_1 = require("../utils/appError.js");
 const communication_guard_js_1 = require("../middlewares/communication.guard.js");
@@ -15,7 +16,7 @@ class ChatService {
         const roleStr = (payload.roleName || '').toLowerCase();
         if (roleStr === 'tenant') {
             const tenant = await database_js_1.default.tenant.findFirst({
-                where: { email: payload.email, companyId: payload.companyId },
+                where: { email: payload.email, companyId: payload.companyId, status: 'Active' },
             });
             if (!tenant)
                 throw new appError_js_1.AppError('Tenant profile not found for this account.', 404, 'NOT_FOUND');
@@ -69,6 +70,15 @@ class ChatService {
                 staff: { select: { id: true, name: true, email: true, phone: true, role: true } },
             },
         });
+        if (participantType === 'TENANT') {
+            const current = await database_js_1.default.tenant.findFirst({
+                where: { companyId, id: participantId, status: 'Active' }, select: { id: true },
+            });
+            if (current?.id !== participantId || (conv && (conv.status !== 'ACTIVE' ||
+                conv.tenantId !== participantId || conv.ownerId || conv.staffId))) {
+                throw new appError_js_1.AppError('Conversation unavailable.', 403, 'FORBIDDEN');
+            }
+        }
         if (!conv) {
             conv = await database_js_1.default.conversation.create({
                 data: {
@@ -91,6 +101,8 @@ class ChatService {
      * Get all active conversations for the user's role and company
      */
     async getConversations(payload) {
+        if (payload.roleName === 'Tenant' || payload.roleName === 'Property Manager')
+            await (0, messagePush_1.assertTenantSession)(database_js_1.default, payload);
         const userEntity = await this.resolveUserEntity(payload);
         if (!payload.companyId && userEntity.role === 'OWNER') {
             const ownerRecord = await database_js_1.default.owner.findUnique({ where: { id: userEntity.entityId } });
@@ -101,6 +113,12 @@ class ChatService {
         if (!payload.companyId)
             throw new appError_js_1.AppError('Company ID missing from user token.', 400);
         if (userEntity.role === 'TENANT') {
+            const existing = await database_js_1.default.conversation.findFirst({
+                where: { companyId: payload.companyId, participantType: 'TENANT', tenantId: userEntity.entityId },
+                select: { status: true, ownerId: true, staffId: true },
+            });
+            if (existing && (existing.status !== 'ACTIVE' || existing.ownerId || existing.staffId))
+                return [];
             const conv = await this.getOrCreateConversation(payload.companyId, 'TENANT', userEntity.entityId);
             return [await this.formatConversation(conv, payload.userId, userEntity.role)];
         }
@@ -114,7 +132,13 @@ class ChatService {
         }
         // Manager: List all conversations across the company
         const convs = await database_js_1.default.conversation.findMany({
-            where: { companyId: payload.companyId },
+            where: { companyId: payload.companyId, OR: [
+                    { participantType: { not: 'TENANT' } },
+                    ...(payload.roleName === 'Property Manager' ? [{
+                            participantType: 'TENANT', status: 'ACTIVE', ownerId: null, staffId: null,
+                            tenant: { is: { companyId: payload.companyId, status: 'Active' } },
+                        }] : []),
+                ] },
             include: {
                 tenant: { select: { id: true, firstName: true, lastName: true, email: true, phone: true, unit: { select: { unitNumber: true } } } },
                 owner: { select: { id: true, name: true, email: true, phone: true } },
@@ -129,12 +153,13 @@ class ChatService {
      */
     async formatConversation(conv, currentUserId, currentRole) {
         const lastMsg = await database_js_1.default.chatMessage.findFirst({
-            where: { conversationId: conv.id },
+            where: { conversationId: conv.id, companyId: conv.companyId },
             orderBy: { createdAt: 'desc' },
         });
         const unreadCount = await database_js_1.default.chatMessage.count({
             where: {
                 conversationId: conv.id,
+                companyId: conv.companyId,
                 status: { in: ['SENT', 'DELIVERED'] },
                 recipientRole: currentRole,
             },
@@ -179,6 +204,11 @@ class ChatService {
         if (!conv || conv.companyId !== payload.companyId) {
             throw new appError_js_1.AppError('Conversation not found or unauthorized.', 404, 'NOT_FOUND');
         }
+        if (conv.participantType === 'TENANT') {
+            if (!conv.tenantId || conv.ownerId || conv.staffId || conv.status !== 'ACTIVE')
+                throw new appError_js_1.AppError('Conversation unavailable.', 403, 'FORBIDDEN');
+            await (0, messagePush_1.assertTenantSession)(database_js_1.default, payload, conv.tenantId);
+        }
         // Verify participant authorization
         const userEntity = await this.resolveUserEntity(payload);
         if (userEntity.role === 'TENANT' && conv.tenantId !== userEntity.entityId) {
@@ -191,7 +221,7 @@ class ChatService {
             throw new appError_js_1.AppError('Forbidden: Access denied to this conversation.', 403, 'FORBIDDEN');
         }
         const messages = await database_js_1.default.chatMessage.findMany({
-            where: { conversationId },
+            where: { conversationId, companyId: conv.companyId },
             orderBy: { createdAt: 'asc' },
         });
         return messages.map((m) => ({
@@ -212,7 +242,7 @@ class ChatService {
      * Send a new text message
      */
     async sendMessage(conversationId, body, payload) {
-        if (!body || !body.trim()) {
+        if (typeof body !== 'string' || !body.trim()) {
             throw new appError_js_1.AppError('Message body cannot be empty.', 400);
         }
         const conv = await database_js_1.default.conversation.findUnique({
@@ -221,13 +251,14 @@ class ChatService {
         if (!conv) {
             throw new appError_js_1.AppError('Conversation not found.', 404);
         }
-        if (!payload.companyId && conv.companyId) {
-            payload.companyId = conv.companyId;
-        }
-        if (conv.companyId !== payload.companyId) {
+        if (!payload.companyId || conv.companyId !== payload.companyId) {
             throw new appError_js_1.AppError('Conversation not found.', 404);
         }
         const userEntity = await this.resolveUserEntity(payload);
+        if (userEntity.role !== 'MANAGER' && (userEntity.role !== conv.participantType ||
+            (userEntity.role === 'TENANT' ? conv.tenantId : userEntity.role === 'OWNER' ? conv.ownerId : conv.staffId) !== userEntity.entityId)) {
+            throw new appError_js_1.AppError('Conversation unavailable.', 403, 'FORBIDDEN');
+        }
         let recipientRole = 'MANAGER';
         let recipientId = 'OFFICE';
         if (userEntity.role === 'MANAGER') {
@@ -236,21 +267,27 @@ class ChatService {
         }
         // Security Guard Check
         (0, communication_guard_js_1.assertChatAllowed)({ roleName: userEntity.role, companyId: payload.companyId }, { roleName: recipientRole, companyId: conv.companyId });
-        const newMsg = await database_js_1.default.chatMessage.create({
-            data: {
-                companyId: payload.companyId,
-                conversationId: conv.id,
-                senderRole: userEntity.role,
-                senderId: payload.userId,
-                recipientRole,
-                recipientId,
-                body: body.trim(),
-                status: 'SENT',
-            },
-        });
-        await database_js_1.default.conversation.update({
-            where: { id: conv.id },
-            data: { lastMessageAt: new Date() },
+        const newMsg = await database_js_1.default.$transaction(async (tx) => {
+            await (0, messagePush_1.assertChatMutation)(tx, payload, conv);
+            const row = await tx.chatMessage.create({
+                data: {
+                    companyId: conv.companyId,
+                    conversationId: conv.id,
+                    senderRole: userEntity.role,
+                    senderId: payload.userId,
+                    recipientRole,
+                    recipientId,
+                    body: body.trim(),
+                    status: 'SENT',
+                },
+            });
+            await tx.conversation.update({
+                where: { id: conv.id, companyId: conv.companyId },
+                data: { lastMessageAt: new Date() },
+            });
+            if ((0, messagePush_1.pushEnabled)())
+                await (0, messagePush_1.messagePush)().enqueueChat(tx, row, payload);
+            return row;
         });
         return {
             id: newMsg.id,
@@ -270,16 +307,24 @@ class ChatService {
      */
     async markAsRead(conversationId, payload) {
         const userEntity = await this.resolveUserEntity(payload);
-        await database_js_1.default.chatMessage.updateMany({
-            where: {
-                conversationId,
-                recipientRole: userEntity.role,
-                status: { in: ['SENT', 'DELIVERED'] },
-            },
-            data: {
-                status: 'READ',
-                readAt: new Date(),
-            },
+        const conv = await database_js_1.default.conversation.findUnique({ where: { id: conversationId } });
+        if (!payload.companyId || !conv || conv.companyId !== payload.companyId ||
+            (userEntity.role !== 'MANAGER' && (userEntity.role !== conv.participantType ||
+                (userEntity.role === 'TENANT' ? conv.tenantId : userEntity.role === 'OWNER' ? conv.ownerId : conv.staffId) !== userEntity.entityId))) {
+            throw new appError_js_1.AppError('Conversation unavailable.', 403, 'FORBIDDEN');
+        }
+        await database_js_1.default.$transaction(async (tx) => {
+            await (0, messagePush_1.assertChatMutation)(tx, payload, conv);
+            await tx.chatMessage.updateMany({
+                where: {
+                    companyId: conv.companyId,
+                    conversationId,
+                    recipientRole: userEntity.role,
+                    ...(userEntity.role === 'TENANT' ? { recipientId: userEntity.entityId } : {}),
+                    status: { in: ['SENT', 'DELIVERED'] },
+                },
+                data: { status: 'READ', readAt: new Date() },
+            });
         });
         return { success: true };
     }

@@ -5,13 +5,13 @@ const zod_1 = require("zod");
 const tenantStatusEnum = zod_1.z.enum(['Active', 'Inactive', 'Pending']);
 exports.createTenantSchema = zod_1.z.object({
     body: zod_1.z.object({
-        firstName: zod_1.z.string({ required_error: 'First name is required' }).trim().min(1, 'First name is required').max(100),
-        lastName: zod_1.z.string({ required_error: 'Last name is required' }).trim().min(1, 'Last name is required').max(100),
-        email: zod_1.z.string({ required_error: 'Email is required' }).trim().email('Invalid email address format').max(255),
-        phone: zod_1.z.string({ required_error: 'Phone number is required' }).trim().min(1, 'Phone number is required').max(30),
+        firstName: zod_1.z.string({ error: issue => issue.input === undefined ? 'First name is required' : undefined }).trim().min(1, 'First name is required').max(100),
+        lastName: zod_1.z.string({ error: issue => issue.input === undefined ? 'Last name is required' : undefined }).trim().min(1, 'Last name is required').max(100),
+        email: zod_1.z.string({ error: issue => issue.input === undefined ? 'Email is required' : undefined }).trim().email('Invalid email address format').max(255),
+        phone: zod_1.z.string({ error: issue => issue.input === undefined ? 'Phone number is required' : undefined }).trim().min(1, 'Phone number is required').max(30),
         unitId: zod_1.z.string().uuid('Invalid Unit ID format').optional().nullable(),
         status: tenantStatusEnum.default('Pending'),
-        password: zod_1.z.string({ required_error: 'Password is required' }).min(6, 'Password must be at least 6 characters'),
+        password: zod_1.z.string({ error: issue => issue.input === undefined ? 'Password is required' : undefined }).min(6, 'Password must be at least 6 characters'),
         dob: zod_1.z.string().optional().nullable(),
         preferredName: zod_1.z.string().optional().nullable(),
         altPhone: zod_1.z.string().optional().nullable(),

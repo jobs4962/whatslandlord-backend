@@ -23,7 +23,7 @@ const propertyStatusEnum = z.enum([
 
 export const createPropertySchema = z.object({
   body: z.object({
-    name: z.string({ required_error: 'Property Name is required' }).min(1, 'Property Name is required').max(255),
+    name: z.string({ error: issue => issue.input === undefined ? 'Property Name is required' : undefined }).min(1, 'Property Name is required').max(255),
     type: propertyTypeEnum.default('Apartment'),
     status: propertyStatusEnum.default('Active'),
     ownershipPercentage: safeNumberSchema(z.number().min(0, 'Percentage cannot be negative').max(100, 'Percentage cannot exceed 100')).default(100),
@@ -40,7 +40,7 @@ export const createPropertySchema = z.object({
     purchasePrice: safeNumberSchema(z.number().min(0, 'Purchase price cannot be negative')).default(0),
     currentValue: safeNumberSchema(z.number().min(0, 'Current value cannot be negative')).default(0),
     monthlyExpenses: safeNumberSchema(z.number().min(0, 'Monthly expenses cannot be negative')).default(0),
-    ownerId: z.string({ required_error: 'Owner ID is required' }).uuid('Invalid Owner ID format'),
+    ownerId: z.string({ error: issue => issue.input === undefined ? 'Owner ID is required' : undefined }).uuid('Invalid Owner ID format'),
     totalFloors: safeNumberSchema(z.number().min(1)).optional(),
     totalBuildings: safeNumberSchema(z.number().min(1)).optional(),
     totalUnits: safeNumberSchema(z.number().min(1)).optional(),

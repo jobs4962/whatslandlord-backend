@@ -1,10 +1,11 @@
 import { Router } from 'express';
-import { directSmsController } from '../controllers/directSms.controller';
 
+// Retire only the parallel tenant sender and its unscoped thread surface.
+// The signed carrier callbacks and account notifications use their own paths.
 const router = Router();
-
-router.get('/:tenantId', (req, res, next) => directSmsController.getThread(req, res, next));
-router.post('/:tenantId/send', (req, res, next) => directSmsController.send(req, res, next));
+router.all(['/:tenantId', '/:tenantId/send'], (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.status(410).json({ code: 'USE_ASSIGNED_SMS' });
+});
 
 export default router;
-

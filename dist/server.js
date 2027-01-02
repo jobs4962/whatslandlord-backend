@@ -4,11 +4,10 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.io = void 0;
+const chatSocket_1 = require("./services/chatSocket");
 const app_1 = __importDefault(require("./app"));
 const http_1 = __importDefault(require("http"));
 const socket_io_1 = require("socket.io");
-const jwt_js_1 = require("./utils/jwt.js");
-const chat_service_js_1 = require("./services/chat.service.js");
 const env_1 = require("./config/env");
 const logger_1 = require("./config/logger");
 const database_1 = __importDefault(require("./config/database"));
@@ -252,69 +251,7 @@ exports.io = new socket_io_1.Server(httpServer, {
     },
 });
 app_1.default.set('io', exports.io);
-exports.io.use((socket, next) => {
-    const token = socket.handshake.auth?.token || socket.handshake.headers?.authorization?.replace('Bearer ', '');
-    if (!token) {
-        return next(new Error('Authentication token missing'));
-    }
-    try {
-        const payload = (0, jwt_js_1.verifyAccessToken)(token);
-        socket.data.user = payload;
-        next();
-    }
-    catch (err) {
-        next(new Error('Invalid token'));
-    }
-});
-exports.io.on('connection', (socket) => {
-    const user = socket.data.user;
-    if (!user)
-        return;
-    const companyRoom = user.companyId ? `company:${user.companyId}` : null;
-    const userRoom = user.userId ? `user:${user.userId}` : null;
-    if (companyRoom)
-        socket.join(companyRoom);
-    if (userRoom)
-        socket.join(userRoom);
-    socket.on('join:conversation', (conversationId) => {
-        socket.join(`conversation:${conversationId}`);
-    });
-    socket.on('leave:conversation', (conversationId) => {
-        socket.leave(`conversation:${conversationId}`);
-    });
-    socket.on('message:send', async (data) => {
-        try {
-            const savedMsg = await chat_service_js_1.chatService.sendMessage(data.conversationId, data.body, user);
-            exports.io.to(`conversation:${data.conversationId}`).emit('message:new', savedMsg);
-            if (companyRoom) {
-                exports.io.to(companyRoom).emit('conversation:updated', {
-                    conversationId: data.conversationId,
-                    lastMessage: savedMsg.body,
-                    lastMessageAt: savedMsg.createdAt,
-                    senderId: savedMsg.senderId,
-                });
-            }
-            socket.emit('message:status', {
-                messageId: savedMsg.id,
-                status: 'DELIVERED',
-            });
-        }
-        catch (err) {
-            socket.emit('message:error', { error: err.message });
-        }
-    });
-    socket.on('message:read', async (data) => {
-        try {
-            await chat_service_js_1.chatService.markAsRead(data.conversationId, user);
-            exports.io.to(`conversation:${data.conversationId}`).emit('message:read_receipt', {
-                conversationId: data.conversationId,
-            });
-        }
-        catch (err) {
-            // ignore
-        }
-    });
-});
+(0, chatSocket_1.attachChatSockets)(exports.io);
 const server = httpServer.listen(env_1.env.PORT, () => {
     logger_1.logger.info(`🚀 WhatsLandlord ERP Backend Server running on http://localhost:${env_1.env.PORT}${env_1.env.API_PREFIX}`);
     logger_1.logger.info(`Environment: ${env_1.env.NODE_ENV}`);

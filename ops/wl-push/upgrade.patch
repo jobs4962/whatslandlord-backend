@@ -1,0 +1,451 @@
+diff --git a/src/config/database.ts b/src/config/database.ts
+index ac3610e7c3a142b1b1f58e615927e777f0fb251c..2eef1218cd15d83caf7fb6743fa67dd917cf8c0e 100644
+--- a/src/config/database.ts
++++ b/src/config/database.ts
+@@ -13,7 +13,6 @@ export const prisma = prismaRaw.$extends({
+     $allModels: {
+       async $allOperations({ model, operation, args, query }) {
+         const store = tenantContext.getStore();
+-        console.log('DEBUG database.ts: store =', store, 'model =', model);
+         if (!store || !store.companyId) {
+           return query(args);
+         }
+diff --git a/src/controllers/chat.controller.ts b/src/controllers/chat.controller.ts
+index 47ad28e5f244e694a0f59a52eca3515fe5f81446..0019fbf8c7a3fbedd1813609e47768ed99085839 100644
+--- a/src/controllers/chat.controller.ts
++++ b/src/controllers/chat.controller.ts
+@@ -1,4 +1,5 @@
+-import { publishTenantEvent } from '../services/messagePush';
++import { assertTenantSession, publishTenantEvent } from '../services/messagePush';
++import prisma from '../config/database.js';
+ import { Response, NextFunction } from 'express';
+ import { AuthenticatedRequest } from '../middlewares/auth.middleware.js';
+ import { sendSuccess } from '../utils/apiResponse.js';
+@@ -23,6 +24,11 @@ export class ChatController {
+       if (!participantType || !participantId) {
+         throw new AppError('participantType and participantId are required.', 400);
+       }
++      if (participantType === 'TENANT') {
++        await assertTenantSession(prisma, req.user, participantId);
++      } else if (req.user.roleName === 'Tenant' || !['STAFF', 'OWNER'].includes(participantType)) {
++        throw new AppError('Conversation unavailable.', 403, 'FORBIDDEN');
++      }
+       const data = await chatService.getOrCreateConversation(
+         req.user.companyId,
+         participantType,
+@@ -97,6 +103,8 @@ export class ChatController {
+   async getContacts(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+     try {
+       if (!req.user) throw new AppError('Unauthorized', 401);
++      if (req.user.roleName !== 'Property Manager') throw new AppError('Directory unavailable.', 403, 'FORBIDDEN');
++      await assertTenantSession(prisma, req.user);
+       const data = await chatService.getContactsDirectory(req.user);
+       return sendSuccess({ res, data });
+     } catch (err) {
+diff --git a/src/server.ts b/src/server.ts
+index 073c91c254d85f54b5ff66186477b3f78c730df8..41333b0ab02e2055374ec0e35496c2e9819eff34 100644
+--- a/src/server.ts
++++ b/src/server.ts
+@@ -1,9 +1,7 @@
+-import { publishTenantEvent } from './services/messagePush';
++import { attachChatSockets } from './services/chatSocket';
+ import app from './app';
+ import http from 'http';
+ import { Server } from 'socket.io';
+-import { verifyAccessToken } from './utils/jwt.js';
+-import { chatService } from './services/chat.service.js';
+ import { env } from './config/env';
+ import { logger } from './config/logger';
+ import prisma from './config/database';
+@@ -277,74 +275,7 @@ export const io = new Server(httpServer, {
+
+ app.set('io', io);
+
+-io.use((socket, next) => {
+-  const token = socket.handshake.auth?.token || socket.handshake.headers?.authorization?.replace('Bearer ', '');
+-  if (!token) {
+-    return next(new Error('Authentication token missing'));
+-  }
+-  try {
+-    const payload = verifyAccessToken(token);
+-    socket.data.user = payload;
+-    next();
+-  } catch (err: any) {
+-    next(new Error('Invalid token'));
+-  }
+-});
+-
+-io.on('connection', (socket) => {
+-  const user = socket.data.user;
+-  if (!user) return;
+-
+-  const companyRoom = user.companyId ? `company:${user.companyId}` : null;
+-  const userRoom = user.userId ? `user:${user.userId}` : null;
+-
+-  if (companyRoom) socket.join(companyRoom);
+-  if (userRoom) socket.join(userRoom);
+-
+-  socket.on('join:conversation', (conversationId: string) => {
+-    socket.join(`conversation:${conversationId}`);
+-  });
+-
+-  socket.on('leave:conversation', (conversationId: string) => {
+-    socket.leave(`conversation:${conversationId}`);
+-  });
+-
+-  socket.on('message:send', async (data: { conversationId: string; body: string }) => {
+-    try {
+-      const savedMsg = await chatService.sendMessage(data.conversationId, data.body, user);
+-      if (!await publishTenantEvent(io, user.companyId, savedMsg.conversationId, savedMsg)) {
+-        io.to(`conversation:${data.conversationId}`).emit('message:new', savedMsg);
+-        if (companyRoom) {
+-          io.to(companyRoom).emit('conversation:updated', {
+-            conversationId: data.conversationId,
+-            lastMessage: savedMsg.body,
+-            lastMessageAt: savedMsg.createdAt,
+-            senderId: savedMsg.senderId,
+-          });
+-        }
+-      }
+-      socket.emit('message:status', {
+-        messageId: savedMsg.id,
+-        status: 'DELIVERED',
+-      });
+-    } catch (err: any) {
+-      socket.emit('message:error', { error: err.message });
+-    }
+-  });
+-
+-  socket.on('message:read', async (data: { conversationId: string }) => {
+-    try {
+-      await chatService.markAsRead(data.conversationId, user);
+-      if (!await publishTenantEvent(io, user.companyId, data.conversationId)) {
+-        io.to(`conversation:${data.conversationId}`).emit('message:read_receipt', {
+-          conversationId: data.conversationId,
+-        });
+-      }
+-    } catch (err: any) {
+-      // ignore
+-    }
+-  });
+-});
++attachChatSockets(io);
+
+ const server = httpServer.listen(env.PORT, () => {
+   logger.info(`🚀 WhatsLandlord ERP Backend Server running on http://localhost:${env.PORT}${env.API_PREFIX}`);
+diff --git a/src/services/auth.service.ts b/src/services/auth.service.ts
+index a41a54328cb6950e7896776d96a612298d1b8142..c2f488676a527223f5cf43428f95ecd4513807ca 100644
+--- a/src/services/auth.service.ts
++++ b/src/services/auth.service.ts
+@@ -165,8 +165,8 @@ export class AuthService {
+
+     const payload = {
+       ...(durableSessions() && user.companyId && ((finalRoleName === 'Property Manager' && isPrimary) ||
+-        ((process.env.WL_RESIDENT_SMS_CARE === 'enabled' || process.env.WL_MESSAGE_PUSH === 'enabled') &&
+-          finalRoleName === 'Tenant' && !isPrimary))
++        ((process.env.WL_RESIDENT_SMS_CARE === 'enabled' || process.env.WL_MESSAGE_PUSH === 'enabled' ||
++          process.env.WL_TENANT_CHAT_SESSIONS === 'enabled') && finalRoleName === 'Tenant' && !isPrimary))
+         ? { sid: randomUUID() } : {}),
+       userId: user.id,
+       email: user.email,
+diff --git a/src/services/chat.service.ts b/src/services/chat.service.ts
+index c5ba016d44b57441ce3a50141646dd317625eeb8..2be92e548381120cf2c57c94d050f6c53f8f600e 100644
+--- a/src/services/chat.service.ts
++++ b/src/services/chat.service.ts
+@@ -1,4 +1,4 @@
+-import { messagePush, pushEnabled } from './messagePush';
++import { assertChatMutation, assertTenantSession, messagePush, pushEnabled } from './messagePush';
+ import prisma from '../config/database.js';
+ import { TokenPayload } from '../utils/jwt.js';
+ import { AppError } from '../utils/appError.js';
+@@ -17,7 +17,7 @@ export class ChatService {
+
+     if (roleStr === 'tenant') {
+       const tenant = await prisma.tenant.findFirst({
+-        where: { email: payload.email, companyId: payload.companyId },
++        where: { email: payload.email, companyId: payload.companyId, status: 'Active' },
+       });
+       if (!tenant) throw new AppError('Tenant profile not found for this account.', 404, 'NOT_FOUND');
+       return { role: 'TENANT', entityId: tenant.id, displayName: `${tenant.firstName} ${tenant.lastName}`.trim() };
+@@ -76,6 +76,15 @@ export class ChatService {
+       },
+     });
+
++    if (participantType === 'TENANT') {
++      const current = await prisma.tenant.findFirst({
++        where: { companyId, id: participantId, status: 'Active' }, select: { id: true },
++      });
++      if (current?.id !== participantId || (conv && (conv.status !== 'ACTIVE' ||
++          conv.tenantId !== participantId || conv.ownerId || conv.staffId))) {
++        throw new AppError('Conversation unavailable.', 403, 'FORBIDDEN');
++      }
++    }
+     if (!conv) {
+       conv = await prisma.conversation.create({
+         data: {
+@@ -100,6 +109,8 @@ export class ChatService {
+    * Get all active conversations for the user's role and company
+    */
+   async getConversations(payload: TokenPayload) {
++    if (payload.roleName === 'Tenant' || payload.roleName === 'Property Manager')
++      await assertTenantSession(prisma, payload);
+     const userEntity = await this.resolveUserEntity(payload);
+
+     if (!payload.companyId && userEntity.role === 'OWNER') {
+@@ -112,6 +123,11 @@ export class ChatService {
+     if (!payload.companyId) throw new AppError('Company ID missing from user token.', 400);
+
+     if (userEntity.role === 'TENANT') {
++      const existing = await prisma.conversation.findFirst({
++        where: { companyId: payload.companyId, participantType: 'TENANT', tenantId: userEntity.entityId },
++        select: { status: true, ownerId: true, staffId: true },
++      });
++      if (existing && (existing.status !== 'ACTIVE' || existing.ownerId || existing.staffId)) return [];
+       const conv = await this.getOrCreateConversation(payload.companyId, 'TENANT', userEntity.entityId);
+       return [await this.formatConversation(conv, payload.userId, userEntity.role)];
+     }
+@@ -128,7 +144,13 @@ export class ChatService {
+
+     // Manager: List all conversations across the company
+     const convs = await prisma.conversation.findMany({
+-      where: { companyId: payload.companyId },
++      where: { companyId: payload.companyId, OR: [
++        { participantType: { not: 'TENANT' } },
++        ...(payload.roleName === 'Property Manager' ? [{
++          participantType: 'TENANT', status: 'ACTIVE', ownerId: null, staffId: null,
++          tenant: { is: { companyId: payload.companyId, status: 'Active' as const } },
++        }] : []),
++      ] },
+       include: {
+         tenant: { select: { id: true, firstName: true, lastName: true, email: true, phone: true, unit: { select: { unitNumber: true } } } },
+         owner: { select: { id: true, name: true, email: true, phone: true } },
+@@ -145,13 +167,14 @@ export class ChatService {
+    */
+   private async formatConversation(conv: any, currentUserId: string, currentRole: string) {
+     const lastMsg = await prisma.chatMessage.findFirst({
+-      where: { conversationId: conv.id },
++      where: { conversationId: conv.id, companyId: conv.companyId },
+       orderBy: { createdAt: 'desc' },
+     });
+
+     const unreadCount = await prisma.chatMessage.count({
+       where: {
+         conversationId: conv.id,
++        companyId: conv.companyId,
+         status: { in: ['SENT', 'DELIVERED'] },
+         recipientRole: currentRole,
+       },
+@@ -200,6 +223,11 @@ export class ChatService {
+       throw new AppError('Conversation not found or unauthorized.', 404, 'NOT_FOUND');
+     }
+
++    if (conv.participantType === 'TENANT') {
++      if (!conv.tenantId || conv.ownerId || conv.staffId || conv.status !== 'ACTIVE')
++        throw new AppError('Conversation unavailable.', 403, 'FORBIDDEN');
++      await assertTenantSession(prisma, payload, conv.tenantId);
++    }
+     // Verify participant authorization
+     const userEntity = await this.resolveUserEntity(payload);
+     if (userEntity.role === 'TENANT' && conv.tenantId !== userEntity.entityId) {
+@@ -213,7 +241,7 @@ export class ChatService {
+     }
+
+     const messages = await prisma.chatMessage.findMany({
+-      where: { conversationId },
++      where: { conversationId, companyId: conv.companyId },
+       orderBy: { createdAt: 'asc' },
+     });
+
+@@ -236,7 +264,7 @@ export class ChatService {
+    * Send a new text message
+    */
+   async sendMessage(conversationId: string, body: string, payload: TokenPayload) {
+-    if (!body || !body.trim()) {
++    if (typeof body !== 'string' || !body.trim()) {
+       throw new AppError('Message body cannot be empty.', 400);
+     }
+
+@@ -274,6 +302,7 @@ export class ChatService {
+     );
+
+     const newMsg = await prisma.$transaction(async tx => {
++      await assertChatMutation(tx, payload, conv);
+       const row = await tx.chatMessage.create({
+         data: {
+           companyId: conv.companyId,
+@@ -320,17 +349,18 @@ export class ChatService {
+          (userEntity.role === 'TENANT' ? conv.tenantId : userEntity.role === 'OWNER' ? conv.ownerId : conv.staffId) !== userEntity.entityId))) {
+       throw new AppError('Conversation unavailable.', 403, 'FORBIDDEN');
+     }
+-    await prisma.chatMessage.updateMany({
+-      where: {
+-        companyId: conv.companyId,
+-        conversationId,
+-        recipientRole: userEntity.role,
+-        status: { in: ['SENT', 'DELIVERED'] },
+-      },
+-      data: {
+-        status: 'READ',
+-        readAt: new Date(),
+-      },
++    await prisma.$transaction(async tx => {
++      await assertChatMutation(tx, payload, conv);
++      await tx.chatMessage.updateMany({
++        where: {
++          companyId: conv.companyId,
++          conversationId,
++          recipientRole: userEntity.role,
++          ...(userEntity.role === 'TENANT' ? { recipientId: userEntity.entityId } : {}),
++          status: { in: ['SENT', 'DELIVERED'] },
++        },
++        data: { status: 'READ', readAt: new Date() },
++      });
+     });
+
+     return { success: true };
+diff --git a/src/services/chatSocket.ts b/src/services/chatSocket.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..da24bec5c0519df6806e20847f496e1a7bfb7ac6
+--- /dev/null
++++ b/src/services/chatSocket.ts
+@@ -0,0 +1,89 @@
++import type { Server } from 'socket.io';
++import { verifyAccessToken } from '../utils/jwt.js';
++import { chatService } from './chat.service.js';
++import { publishTenantEvent } from './messagePush';
++import prisma from '../config/database.js';
++
++// Shared by the server and the loopback integration fixture. No listener or cron on import.
++export function attachChatSockets(io: Server) {
++  io.use((socket, next) => {
++    const token = socket.handshake.auth?.token || socket.handshake.headers?.authorization?.replace('Bearer ', '');
++    if (!token) {
++      return next(new Error('Authentication token missing'));
++    }
++    try {
++      const payload = verifyAccessToken(token);
++      socket.data.user = payload;
++      next();
++    } catch (err: any) {
++      next(new Error('Invalid token'));
++    }
++  });
++
++  io.on('connection', (socket) => {
++    const user = socket.data.user;
++    if (!user) return;
++
++    const companyRoom = user.companyId ? `company:${user.companyId}` : null;
++    const userRoom = user.userId ? `user:${user.userId}` : null;
++
++    if (companyRoom) socket.join(companyRoom);
++    if (userRoom) socket.join(userRoom);
++
++    socket.on('join:conversation', async (conversationId: string) => {
++      try {
++        if (typeof conversationId !== 'string' || !conversationId || user.roleName === 'Tenant') return;
++        const thread = await prisma.conversation.findFirst({
++          where: { id: conversationId, companyId: user.companyId, status: 'ACTIVE' },
++          select: { companyId: true, participantType: true, ownerId: true, staffId: true }
++        });
++        if (!user.companyId || !thread || thread.companyId !== user.companyId || thread.participantType === 'TENANT') return;
++        const actor = await chatService.resolveUserEntity(user);
++        if (actor.role === 'MANAGER' ||
++            (thread.participantType === 'OWNER' && actor.role === 'OWNER' && thread.ownerId === actor.entityId) ||
++            (thread.participantType === 'STAFF' && actor.role === 'STAFF' && thread.staffId === actor.entityId))
++          await socket.join(`conversation:${conversationId}`);
++      } catch { /* No membership on an unavailable lookup. */ }
++    });
++
++    socket.on('leave:conversation', (conversationId: string) => {
++      socket.leave(`conversation:${conversationId}`);
++    });
++
++    socket.on('message:send', async (data: { conversationId: string; body: string }) => {
++      try {
++        const savedMsg = await chatService.sendMessage(data.conversationId, data.body, user);
++        if (!await publishTenantEvent(io, user.companyId, savedMsg.conversationId, savedMsg)) {
++          io.to(`conversation:${data.conversationId}`).emit('message:new', savedMsg);
++          if (companyRoom) {
++            io.to(companyRoom).emit('conversation:updated', {
++              conversationId: data.conversationId,
++              lastMessage: savedMsg.body,
++              lastMessageAt: savedMsg.createdAt,
++              senderId: savedMsg.senderId,
++            });
++          }
++        }
++        socket.emit('message:status', {
++          messageId: savedMsg.id,
++          status: 'DELIVERED',
++        });
++      } catch (err: any) {
++        socket.emit('message:error', { error: 'Message unavailable' });
++      }
++    });
++
++    socket.on('message:read', async (data: { conversationId: string }) => {
++      try {
++        await chatService.markAsRead(data.conversationId, user);
++        if (!await publishTenantEvent(io, user.companyId, data.conversationId)) {
++          io.to(`conversation:${data.conversationId}`).emit('message:read_receipt', {
++            conversationId: data.conversationId,
++          });
++        }
++      } catch (err: any) {
++        socket.emit('message:error', { error: 'Read receipt unavailable' });
++      }
++    });
++  });
++}
+diff --git a/src/services/messagePush.ts b/src/services/messagePush.ts
+index 029ba3cbe86d7e964c5836f808f55b84e3124c5e..178a60f9e977f8ea92a87b242ae1b82246232859 100644
+--- a/src/services/messagePush.ts
++++ b/src/services/messagePush.ts
+@@ -6,7 +6,32 @@ import type { TokenPayload } from '../utils/jwt';
+ import type { AuthenticatedRequest } from '../middlewares/auth.middleware';
+ import type { Response } from 'express';
+
+-const { propertyConfig } = require('../../ops/wl-push/property-host.cjs');
++import { AppError } from '../utils/appError';
++const { propertyConfig, tenantChatGuard } = require('../../ops/wl-push/property-host.cjs');
++const chatGuard = tenantChatGuard(prisma, computeCompanySubscriptionState);
++export async function assertTenantSession(tx: any, actor: TokenPayload, tenantId?: string | null) {
++  if (!communicationsKeysReady || !await chatGuard.allows(tx, actor, tenantId))
++    throw new AppError('Chat session unavailable.', 403, 'FORBIDDEN');
++}
++
++// Lock the actual conversation before writing. A change of company, type or target
++// after the earlier lookup must never redirect an in-flight message or read receipt.
++export async function assertChatMutation(tx: any, actor: TokenPayload, previous: {
++    id: string, companyId: string, participantType: string, tenantId: string | null,
++    ownerId: string | null, staffId: string | null }) {
++  const rows = await tx.$queryRaw`SELECT id,companyId,participantType,tenantId,ownerId,staffId,status
++    FROM conversations WHERE id=${previous.id} AND companyId=${actor.companyId} FOR UPDATE`;
++  const c = rows[0];
++  if (rows.length !== 1 || c.id !== previous.id || c.companyId !== previous.companyId ||
++      c.companyId !== actor.companyId || c.status !== 'ACTIVE' || c.participantType !== previous.participantType ||
++      c.tenantId !== previous.tenantId || c.ownerId !== previous.ownerId || c.staffId !== previous.staffId)
++    throw new AppError('Conversation unavailable.', 403, 'FORBIDDEN');
++  if (c.participantType === 'TENANT') {
++    if (!c.tenantId || c.ownerId || c.staffId) throw new AppError('Conversation unavailable.', 403, 'FORBIDDEN');
++    await assertTenantSession(tx, actor, c.tenantId);
++  }
++}
++
+ export const pushEnabled = () => process.env.WL_MESSAGE_PUSH === 'enabled';
+ let service: any;
+ export function messagePush() {
+@@ -31,11 +56,10 @@ export async function deviceEndpoint(req: AuthenticatedRequest, res: Response) {
+ // Return true whenever this module owns the event, even on a failed authorization lookup.
+ export async function publishTenantEvent(io: any, companyId: string | undefined, conversationId: string,
+     message?: { id: string, senderId: string, body: string, senderRole: string, recipientRole: string, createdAt: Date }) {
+-  if (!pushEnabled()) return false;
+   if (!companyId || !conversationId) return true;
+   if (message && message.senderRole !== 'TENANT' && message.recipientRole !== 'TENANT') return false;
+   try {
+-    return await messagePush().publish(io, companyId, conversationId, message);
++    return await chatGuard.publish(io, companyId, conversationId, message);
+   } catch {
+     // No contents, tokens, user identifiers or provider response in the log.
+     console.warn('Property chat refresh unavailable');

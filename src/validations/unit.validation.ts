@@ -13,9 +13,9 @@ const unitStatusEnum = z.enum([
 
 export const createUnitSchema = z.object({
   body: z.object({
-    propertyId: z.string({ required_error: 'Property ID is required' }).uuid('Invalid Property ID format'),
+    propertyId: z.string({ error: issue => issue.input === undefined ? 'Property ID is required' : undefined }).uuid('Invalid Property ID format'),
     buildingId: z.string().uuid('Invalid Building ID format').optional(),
-    unitNumber: z.string({ required_error: 'Unit number is required' }).min(1, 'Unit number is required').max(50),
+    unitNumber: z.string({ error: issue => issue.input === undefined ? 'Unit number is required' : undefined }).min(1, 'Unit number is required').max(50),
     floor: safeNumberSchema(z.number().int('Floor must be an integer')).default(1),
     bedrooms: safeNumberSchema(z.number().int('Bedrooms must be an integer').min(0, 'Bedrooms cannot be negative')).default(1),
     bathrooms: safeNumberSchema(z.number().min(0, 'Bathrooms cannot be negative')).default(1),

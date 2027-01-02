@@ -33,6 +33,7 @@ const integration_routes_1 = __importDefault(require("./integration.routes"));
 const company_routes_1 = __importDefault(require("./company.routes"));
 const restoreBin_routes_1 = __importDefault(require("./restoreBin.routes"));
 const aiGuide_routes_1 = __importDefault(require("./aiGuide.routes"));
+const messagePush_routes_1 = __importDefault(require("./messagePush.routes"));
 const chat_routes_1 = __importDefault(require("./chat.routes"));
 const communications_routes_1 = __importDefault(require("./communications.routes"));
 const directSms_routes_1 = __importDefault(require("./directSms.routes"));
@@ -80,6 +81,7 @@ router.use('/reports', auth_middleware_1.authMiddleware, report_routes_1.default
 router.use('/integrations', auth_middleware_1.authMiddleware, integration_routes_1.default);
 router.use('/restore-bin', auth_middleware_1.authMiddleware, restoreBin_routes_1.default);
 router.use('/ai-guide', aiGuide_routes_1.default);
+router.use('/push', auth_middleware_1.authMiddleware, messagePush_routes_1.default);
 router.use('/chat', chat_routes_1.default);
 router.use('/communications', auth_middleware_1.authMiddleware, communications_routes_1.default);
 router.use('/direct-sms', auth_middleware_1.authMiddleware, directSms_routes_1.default);
